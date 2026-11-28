@@ -41,6 +41,7 @@ export type TgAction =
   | { kind: "kill"; chatId: number; yes: boolean; nonce?: string }
   | { kind: "clear"; chatId: number; doIt: boolean; nonce?: string }
   | { kind: "prompt"; chatId: number; text: string }
+  | { kind: "photoPrompt"; chatId: number; messageId: number; fileId: string; caption?: string }
   | { kind: "dialogAnswer"; chatId: number; dialogId: number; index: number }
   | { kind: "dialogCancel"; chatId: number; dialogId: number }
   | { kind: "dialogText"; chatId: number; replyToMessageId: number; text: string }
@@ -164,14 +165,30 @@ export function route(
 
   const msg = update.message;
   if (!msg) return { kind: "ignore" }; // edited_message, etc.
+  if (msg.from?.is_bot) return { kind: "ignore" };
+  // Compressed photo (message.photo): caption is a LITERAL prompt — never
+  // routed through / command parsing, isDialogMessage/plainAnswer, or the
+  // unpaired pair path beyond the /start check. The largest PhotoSize wins.
+  if (msg.photo && msg.photo.length > 0) {
+    const chatId = msg.chat.id;
+    const fromId = msg.from?.id ?? -1;
+    if (ownerId === undefined) {
+      const t = msg.caption?.trim();
+      if (t === "/start" || t?.startsWith("/start@")) return { kind: "pair", chatId, fromId };
+      return { kind: "notAuthorized", chatId, fromId };
+    }
+    if (fromId !== ownerId) return { kind: "notAuthorized", chatId, fromId };
+    const best = msg.photo[msg.photo.length - 1]!;
+    const caption = msg.caption?.trim();
+    return { kind: "photoPrompt", chatId, messageId: msg.message_id, fileId: best.file_id, ...(caption ? { caption } : {}) };
+  }
   // R9 (live 2026-10-08): an incoming rich message (e.g. forwarded) carries
   // `rich_message` blocks and NO `text` — project to plain text so it routes
   // like text instead of being silently ignored. `text` wins if both present.
   const rawText = msg.text ?? (msg.rich_message ? blocksToPlainText(msg.rich_message.blocks) : undefined);
-  if (!rawText) return { kind: "ignore" }; // non-text (photo, …), empty
+  if (!rawText) return { kind: "ignore" }; // non-text, empty
   const chatId = msg.chat.id;
   const fromId = msg.from?.id ?? -1;
-  if (msg.from?.is_bot) return { kind: "ignore" };
 
   if (ownerId === undefined) {
     const t = rawText.trim();

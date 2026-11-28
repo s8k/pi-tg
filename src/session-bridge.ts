@@ -174,6 +174,12 @@ export interface BridgeDeps {
    */
   onPromptAccepted?: () => void;
   /**
+   * Inbound photo download: resolves the file_id to a saved file (plus the
+   * raw bytes for the image part). index.ts wires it to the Telegram client.
+   * Optional — a photo with no downloader reports a ⚠️ message instead.
+   */
+  downloadPhoto?(fileId: string, chatId: number, messageId: number): Promise<{ path: string; mimeType: string; base64: string }>;
+  /**
    * The user pressed the native Stop on the RUN'S draft (stopped_message_
    * generation's draft_id): the mirror arms its can_stop=false reset packet
    * so the next send to the (suppressed) draft id renders again. index.ts
@@ -657,6 +663,41 @@ export class SessionBridge {
         this.deps.onPromptAccepted?.();
         const busy = !pi.isIdle();
         pi.sendPrompt(action.text, busy ? "steer" : "now");
+        if (busy) await out.send(action.chatId, "⚡️ Message queued");
+        return;
+      }
+      case "photoPrompt": {
+        // B6: identical gate to the text path — never download or prompt
+        // while a MANUAL compaction is in flight.
+        if (this.compactState) {
+          await out.send(
+            action.chatId,
+            "🗜 Compaction already in progress — resend your prompt after it finishes"
+          );
+          const c = this.compactState;
+          if (c && c.draftId !== 0)
+            void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+          return;
+        }
+        if (!this.deps.downloadPhoto) {
+          await out.send(action.chatId, "⚠️ Photo handling unavailable — no downloader is wired.");
+          return;
+        }
+        let dl: { path: string; mimeType: string; base64: string };
+        try {
+          dl = await this.deps.downloadPhoto(action.fileId, action.chatId, action.messageId);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await out.send(action.chatId, `⚠️ Photo download failed: ${escapeHtml(msg)}`);
+          return; // NO onPromptAccepted / no spinner / no prompt — nothing may be raised
+        }
+        // T6 early draft: the spinner goes out as soon as the photo is accepted —
+        // BEFORE the busy check (a broken ctx must not keep the draft from going out).
+        this.deps.onPromptAccepted?.();
+        const busy = !pi.isIdle();
+        pi.sendPrompt(action.caption ?? "Photo attached", busy ? "steer" : "now", [
+          { type: "image", data: dl.base64, mimeType: dl.mimeType },
+        ]);
         if (busy) await out.send(action.chatId, "⚡️ Message queued");
         return;
       }

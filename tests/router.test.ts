@@ -298,3 +298,52 @@ test("typed /compact <instructions> carries them (inline-picker parity)", () => 
   assert.deepEqual(route(msgUpdate(1, owner, "/compact keep the tests"), owner), { kind: "compact", chatId: 7, instructions: "keep the tests" });
   assert.deepEqual(route(msgUpdate(2, owner, "/compact"), owner), { kind: "compact", chatId: 7 });
 });
+
+// ── Inbound photos (message.photo) ──
+
+const photoUpdate = (updateId: number, id: number, opts?: { caption?: string; bot?: boolean; photos?: { file_id: string; file_unique_id: string; width: number; height: number }[] }): TgUpdate => ({
+  update_id: updateId,
+  message: {
+    message_id: updateId * 10,
+    date: 1,
+    chat,
+    from: from(id, opts?.bot ?? false),
+    photo: opts?.photos ?? [
+      { file_id: "small", file_unique_id: "u1", width: 90, height: 90 },
+      { file_id: "medium", file_unique_id: "u2", width: 320, height: 240 },
+      { file_id: "large", file_unique_id: "u3", width: 800, height: 600 },
+    ],
+    ...(opts?.caption !== undefined ? { caption: opts.caption } : {}),
+  },
+});
+
+test("photo: owner → photoPrompt with the largest PhotoSize + literal caption (never /commands)", () => {
+  assert.deepEqual(route(photoUpdate(1, 5, { caption: "/status bar overlaps" }), 5), {
+    kind: "photoPrompt", chatId: 7, messageId: 10, fileId: "large", caption: "/status bar overlaps",
+  });
+  // whitespace caption → omitted
+  assert.deepEqual(route(photoUpdate(2, 5, { caption: "   " }), 5), {
+    kind: "photoPrompt", chatId: 7, messageId: 20, fileId: "large",
+  });
+  // no caption → omitted
+  assert.deepEqual(route(photoUpdate(3, 5), 5), {
+    kind: "photoPrompt", chatId: 7, messageId: 30, fileId: "large",
+  });
+});
+
+test("photo: unpaired user → pair only for /start caption, else notAuthorized", () => {
+  assert.deepEqual(route(photoUpdate(1, 42, { caption: "/start" }), undefined), { kind: "pair", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(photoUpdate(2, 42, { caption: "/start@MyBot" }), undefined), { kind: "pair", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(photoUpdate(3, 42, { caption: "hi" }), undefined), { kind: "notAuthorized", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(photoUpdate(4, 42), undefined), { kind: "notAuthorized", chatId: 7, fromId: 42 });
+});
+
+test("photo: non-owner → notAuthorized; bot sender → ignore", () => {
+  assert.deepEqual(route(photoUpdate(1, 99, { caption: "hi" }), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+  assert.deepEqual(route(photoUpdate(2, 99), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+  assert.deepEqual(route(photoUpdate(3, 5, { bot: true }), 5), { kind: "ignore" });
+  // the largest PhotoSize wins even with a single-entry list
+  assert.deepEqual(route(photoUpdate(4, 5, { photos: [{ file_id: "only", file_unique_id: "u", width: 10, height: 10 }] }), 5), {
+    kind: "photoPrompt", chatId: 7, messageId: 40, fileId: "only",
+  });
+});
