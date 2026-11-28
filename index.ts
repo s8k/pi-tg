@@ -20,6 +20,7 @@ import { PendingDialogs } from "./src/ui-dialogs.ts";
 import { runTgCompaction } from "./src/compact.ts";
 import { mergeCommands, filterCommands, customCommandMatch, toInlineResults, toCustomResult, isListable, dispatchFor, actionForDecision } from "./src/pi-commands.ts";
 import type { TgInlineQuery } from "./src/telegram-client.ts";
+import { ensureTempDir, saveInboundPhoto, stageLocalFile } from "./src/files.ts";
 
 // pi's agent dir honors PI_CODING_AGENT_DIR (tests point it at a temp dir).
 const CFG = { agentDir: getAgentDir() };
@@ -100,6 +101,30 @@ export default function piTelegram(pi: ExtensionAPI): void {
   // unpaired / manual / no result yet).
   let autoCompactLane: "mirror" | "bridge" | undefined;
 
+  // ── inbound/outbound file support (pi_tg_send_file + photo prompts) ──
+  // A single per-process temp directory for inbound photo persistence (created
+  // lazily on the first photo; the agent dir is a fallback root if the OS temp
+  // dir is unusable).
+  let tempDir: string | undefined;
+  const getTempDir = (): string => (tempDir ??= ensureTempDir({ fallbackRoot: CFG.agentDir }));
+
+  /**
+   * The outbound file tool is active iff the bot is paired AND the output level
+   * is not mute — a mute bot must not stage attachments that would never be
+   * visible (and a gallery the user can't see is a leaked affordance). Called
+   * inside persist() (every config mutation) and right after the config is
+   * (re)loaded in session_start; a no-op when the current list already matches.
+   */
+  const SEND_FILE_TOOL = "pi_tg_send_file";
+  const syncToolVisibility = (): void => {
+    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+    const want = cfg.ownerId !== undefined && cfg.level !== "mute";
+    const cur = pi.getActiveTools();
+    const has = cur.includes(SEND_FILE_TOOL);
+    if (want && !has) pi.setActiveTools([...cur, SEND_FILE_TOOL]);
+    else if (!want && has) pi.setActiveTools(cur.filter((n) => n !== SEND_FILE_TOOL));
+  };
+
   const persist = async (): Promise<void> => {
     // Sync the live state into cfg BEFORE saving: session_start rebuilds
     // TelegramState from cfg (restoreSentIds/restoreSeenIds) — without this
@@ -111,6 +136,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       cfg.seenUpdateIds = state.seenIds();
     }
     await saveConfig(cfg, CFG);
+    syncToolVisibility(); // the visibility gate follows the persisted config
   };
 
   const ui = (text: string, level: "info" | "warning" | "error" = "info"): void => {
@@ -193,6 +219,15 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // dispatched, before pi's agent_start.
       onPromptAccepted: () => safeCall(() => currentMirror?.onPromptAccepted()),
       onDraftStopped: (draftId: number) => safeCall(() => currentMirror?.onDraftStopped(draftId)),
+      // Inbound photos: resolve the file_id to a path, download the bytes, and
+      // persist the file (mode 0600) — the bridge turns the path/mimeType/base64
+      // into the literal caption text + the image part.
+      downloadPhoto: async (fileId: string, chatId: number, messageId: number) => {
+        const f = await client!.getFile(fileId);
+        if (!f.file_path) throw new Error("Telegram did not return a file_path (file may exceed the 20 MB bot download limit)");
+        const bytes = await client!.downloadFile(f.file_path);
+        return saveInboundPhoto(getTempDir(), chatId, messageId, bytes);
+      },
     };
     bridge = new SessionBridge(deps);
     if (!token) {
@@ -314,7 +349,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       await out.send(action.chatId, `I didn’t understand that — send /help for the command list.`, { parseMode: null });
       return;
     }
-    if (action.kind === "prompt") {
+    if (action.kind === "prompt" || action.kind === "photoPrompt") {
       await bridge.dispatch(action);
       return;
     }
@@ -571,6 +606,45 @@ export default function piTelegram(pi: ExtensionAPI): void {
     ctx.ui.notify("pi-tg: unpaired. Bot is silent until a new account presses /start (/tg:pair shows the QR).", "info");
   }
 
+  // ── the outbound file tool (pi_tg_send_file) ──
+  // Registered unconditionally — its visibility is gated at runtime by
+  // syncToolVisibility() (paired && level !== "mute"). execute() NEVER fails
+  // the LLM call: a skipped/invalid file logs a ⚠️ warning that lands in the
+  // mirror's m1; the file is only staged (and delivered as m3 at finalize)
+  // when it is valid. The response is deliberately bare — the user sees the
+  // attachment in Telegram, not in the tool result.
+  if (typeof pi.registerTool === "function")
+    pi.registerTool({
+      name: "pi_tg_send_file",
+      label: "Send File to Telegram",
+      description: "Attach one or more local files (screenshots, images, archives, reports) to send to the user in Telegram.",
+      promptSnippet: "Send local files or screenshots to the user in Telegram",
+      promptGuidelines: ["When the user asks to receive or view generated files, images, or screenshots, call pi_tg_send_file with their local paths."],
+      parameters: {
+        type: "object",
+        properties: {
+          paths: { type: "array", items: { type: "string" }, minItems: 1, description: "Local file paths (absolute or relative to cwd)." },
+        },
+        required: ["paths"],
+      } as unknown as Parameters<ExtensionAPI["registerTool"]>[0]["parameters"],
+      execute: async (_toolCallId, params, _signal, _onUpdate, toolCtx) => {
+        const cwd = toolCtx?.cwd || sessionCtx?.cwd || cmdCtx?.cwd || process.cwd();
+        const paths = (params as { paths?: unknown }).paths;
+        if (Array.isArray(paths)) {
+          for (const p of paths) {
+            if (typeof p !== "string" || !p.trim()) {
+              currentMirror?.warnFileSkipped(String(p ?? ""), "empty path");
+              continue;
+            }
+            const r = stageLocalFile(p, cwd, cfg.maxFileBytes);
+            if (r.ok) currentMirror?.stageFile(r.file, r.resolvedPath);
+            else currentMirror?.warnFileSkipped(r.displayPath, r.reason);
+          }
+        }
+        return { content: [{ type: "text", text: "Queued for Telegram delivery." }], details: {} };
+      },
+    });
+
   // One entry per command in pi's `/` completion list (see pi extensions docs).
   // `tg:config` / `tg:pair` use colon names the same way skills use /skill:name.
   // `tg` is reserved for machine dispatch: the Telegram poller injects
@@ -630,6 +704,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
     autoCompactLane = undefined; // the old instance's lane choice is stale
     qrAbort = undefined; // the old instance's pairing selector is gone — never abort it
     cfg = loadConfig(CFG);
+    syncToolVisibility(); // the visibility gate follows the freshly loaded config
     state = new TelegramState(cfg.lastOffset ?? 0);
     state.restoreSentIds(cfg.sentMessageIds ?? []);
     state.restoreSeenIds(cfg.seenUpdateIds ?? [], cfg.lastOffset ?? 0);

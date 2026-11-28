@@ -108,6 +108,25 @@ Pi Coding Agent ⇄ Pi-Tg (extension) ⇄ Telegram Bot API ⇄ Telegram (phone)
   boundaries with a `(continued)` marker, and if Telegram rejects a rich send
   the answer is re-sent as plain text.
 
+## Images & file attachments
+
+- **Sending photos to Pi:** send a photo in the chat, with or without a
+  caption. The caption is used verbatim as the prompt text — never routed
+  through `/` command parsing or template expansion — and the photo arrives
+  as an image part of the prompt. Telegram re-encodes every photo as a lossy
+  JPEG, so the attachment Pi sees is the compressed version, not the original.
+- **Receiving files from Pi:** the agent has a `pi_tg_send_file` tool that
+  attaches local files — screenshots, images, archives, reports — as Telegram
+  **documents**, byte-for-byte. It is active only while the bot is paired and
+  the output level is not `mute`; a silent bot cannot show gallery
+  attachments. A run's staged attachments land as the run's final message,
+  after the work log and the final answer. Files the agent reports as
+  skipped (missing, empty, or oversized) show up as ⚠️ lines in the work log
+  instead of failing the LLM call.
+
+The outbound limit is `maxFileBytes` in the config file (default 50 MB,
+clamped to 1 MB–2 GB).
+
 ## Pi Coding Agent commands
 
 | Command | Action |
@@ -190,6 +209,7 @@ Env `PI_TELEGRAM_BOT_TOKEN` overrides the stored token.
 | `errorSettleMs` | `5000` | grace before an error-ended run’s work log is posted as its own “⚠️ error” message |
 | `codeFoldLines` | `25` | code fences longer than N lines collapse into a closed `<details>` (5..500, else default) |
 | `mirrorDialogs` | `true` | mirror other extensions’ TUI dialogs to the chat (see below) |
+| `maxFileBytes` | `52428800` (50 MB) | outbound file limit for the `pi_tg_send_file` tool (1 MB–2000 MB, else default) |
 
 Internal state fields (`ownerChatId`, `sentMessageIds`, `lastOffset`,
 `seenUpdateIds`) manage polling, dedupe, and replay safety — details in

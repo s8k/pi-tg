@@ -20,7 +20,8 @@ rule mechanically.
 
 | Module | Responsibility |
 |---|---|
-| `src/config.ts` | config load/save, env token override, sanitize (id cap, sent-ids cap) |
+| `src/config.ts` | config load/save, env token override, sanitize (id cap, sent-ids cap, `maxFileBytes`) |
+| `src/files.ts` | temp dir creation (`ensureTempDir`), 12-byte image MIME sniff, inbound photo persistence (`saveInboundPhoto`), outbound file validation/staging (`stageLocalFile`) |
 | `src/telegram-client.ts` | Bot API calls, 429 retry, poller loop + offset management |
 | `src/rich-blocks.ts` | the blocks tier: `TgBlock`/`TgRichText` types, cost model, `inlineToRichText`, `mdToBlocks`, `tailBlocks`/`chunkBlocks` @32k, `blocksToPlainText` (pure) |
 | `src/markdown.ts` | survivors: `richUnits` block skeleton, `chunkText` plain-rung chunking, work-log helpers (`toolArgsJson` / `extractWhy`) |

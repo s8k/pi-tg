@@ -54,9 +54,18 @@ const handlers = new Map<string, (...a: unknown[]) => unknown>();
 // command handler — exactly what real pi does (the poller's dispatch path).
 let tgCommand: { handler: (args: string, ctx: unknown) => Promise<void> } | undefined;
 let tgConfigCommand: { handler: (args: string, ctx: unknown) => Promise<void> } | undefined;
+let tgUnpairCommand: { handler: (args: string, ctx: unknown) => Promise<void> } | undefined;
 // every sendUserMessage the extension sends (the resource-command execution
 // path: chosen picker item → cmdSend → pi.sendUserMessage("/name args"))
 const sentMessages: string[] = [];
+// Rich sendUserMessage payloads (content array + opts) — the inbound-photo
+// dispatch path. Recorded for assertions; the string path is replayed through
+// the captured /tg command handler below, exactly like real pi does.
+const contentMessages: { content: unknown; opts: unknown }[] = [];
+// pi_tg_send_file registrations + the active-tools list (pi's runtime
+// auto-activates a freshly registered tool — mimic that starting state).
+const registeredTools: { name: string; execute: (...args: unknown[]) => Promise<unknown> }[] = [];
+let activeTools = ["read", "bash", "edit", "write", "pi_tg_send_file"];
 // The ctx the fake pi hands to the /tg command handler (the handler stores it
 // as the adapter's cmdCtx). Minimal by default; a test whose action reads ctx
 // (e.g. stop → isIdle) swaps in a fuller one for its duration.
@@ -65,13 +74,23 @@ piTelegram({
   registerCommand: (name: string, def: unknown) => {
     if (name === "tg") tgCommand = def as typeof tgCommand;
     if (name === "tg:config") tgConfigCommand = def as typeof tgConfigCommand;
+    if (name === "tg:unpair") tgUnpairCommand = def as typeof tgUnpairCommand;
+  },
+  registerTool: (tool: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) => {
+    registeredTools.push(tool);
+  },
+  getActiveTools: () => [...activeTools],
+  setActiveTools: (tools: string[]) => {
+    activeTools = [...tools];
   },
   on: (name: string, fn: (...a: unknown[]) => unknown) => handlers.set(name, fn),
-  sendUserMessage: (text: string, _opts?: unknown) => {
-    if (typeof text === "string") {
-      sentMessages.push(text);
-      if (text.startsWith("/tg ") && tgCommand)
-        void tgCommand.handler(text.slice(4), cmdCtxFake);
+  sendUserMessage: (content: unknown, opts?: unknown) => {
+    if (typeof content === "string") {
+      sentMessages.push(content);
+      if (content.startsWith("/tg ") && tgCommand)
+        void tgCommand.handler(content.slice(4), cmdCtxFake);
+    } else {
+      contentMessages.push({ content, opts });
     }
   },
   // the session's resource commands (mimics pi.getCommands): one extension
@@ -1342,4 +1361,229 @@ test("smoke: session card carries a 💲 cost line when the session branch has c
   const card = calls.find((c) => c.method === "sendRichMessage")!.markdown;
   assert.ok(card.includes("💲 cost: $0.465"), `the card carries the summed cost line (got: ${card})`);
   assert.ok(card.includes("🪙 tokens: ↑1k ↓100"), "the tokens line is intact");
+});
+
+// ── Task 5: pi_tg_send_file tool, visibility gate, inbound photo dispatch ──
+
+/** The paired config the smoke tests agree on (written before each session_start). */
+const PAIRED_CFG = { botToken: "TEST-TOKEN", ownerId: 123456, level: "full" };
+/** A fake wire with a scripted long poll: batch 1 teaches the owner chat,
+ *  later batches hang until the test resolves them. Every message-sending
+ *  call gets a fresh message_id that is echoed back into `calls`. */
+function scriptedWire(calls: { method: string; body: unknown; markdown: string; id?: number }[]): {
+  resolveLongPoll: (updates: unknown[]) => void;
+  getUpdatesCount: () => number;
+} {
+  let batch = 0;
+  let nextId = 9000;
+  let resolveLongPoll: (updates: unknown[]) => void = () => {};
+  globalThis.fetch = (async (url: string, init?: RequestInit): Promise<Response> => {
+    const u = String(url);
+    const method = u.split("/").pop() ?? "";
+    let body: Record<string, unknown> | FormData;
+    if (init?.body instanceof FormData) body = init.body;
+    else {
+      try { body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>; } catch { body = {}; }
+    }
+    const blocks = !(body instanceof FormData) ? (body as { rich_message?: { blocks?: unknown[] } }).rich_message?.blocks : undefined;
+    const call = { method, body, markdown: blocks ? blocksToPlainText(blocks as TgBlock[]) : "" } as { method: string; body: unknown; markdown: string; id?: number };
+    calls.push(call);
+    if (method === "getMe")
+      return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: "Tg", username: "tgb" } }), { status: 200 });
+    if (method === "getUpdates") {
+      batch++;
+      if (batch === 1)
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                update_id: 1,
+                message: { message_id: 1, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hi" },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      return new Promise<Response>((resolve, reject) => {
+        const sig = init?.signal;
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (sig) {
+          if (sig.aborted) onAbort();
+          else sig.addEventListener("abort", onAbort, { once: true });
+        }
+        resolveLongPoll = (updates: unknown[]) => resolve(new Response(JSON.stringify({ ok: true, result: updates }), { status: 200 }));
+      });
+    }
+    if (method === "sendMessage" || method === "sendRichMessage" || method === "sendDocument") {
+      call.id = ++nextId;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: call.id } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  }) as typeof fetch;
+  return { resolveLongPoll: (updates) => resolveLongPoll(updates), getUpdatesCount: () => batch };
+}
+test("smoke: pi_tg_send_file visibility tracks paired && level !== mute", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const calls: { method: string; body: unknown; markdown: string; id?: number }[] = [];
+  const wire = scriptedWire(calls);
+  const ownerMsg = (updateId: number, text: string) => ({
+    update_id: updateId,
+    message: { message_id: 600 + updateId, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false }, text },
+  });
+  handlers.get("session_start")!({}, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 2, "owner chat learned");
+
+  // paired + full at session_start → the tool is active
+  assert.ok(activeTools.includes("pi_tg_send_file"), "paired + full: the tool is active");
+
+  // /level_mute → the tool is removed
+  await waitFor(() => wire.getUpdatesCount() >= 2, "batch issued");
+  wire.resolveLongPoll([ownerMsg(11, "/level_mute")]);
+  await waitFor(() => calls.some((c) => c.method === "sendMessage" && String((c.body as { text?: string }).text ?? "").includes("🔇")), "/level_mute confirmed");
+  assert.ok(!activeTools.includes("pi_tg_send_file"), "mute: the tool is dropped");
+
+  // /level_minimal → the tool is re-added
+  await waitFor(() => wire.getUpdatesCount() >= 3, "batch issued");
+  wire.resolveLongPoll([ownerMsg(12, "/level_minimal")]);
+  await waitFor(() => calls.some((c) => c.method === "sendMessage" && String((c.body as { text?: string }).text ?? "").includes("🔉")), "/level_minimal confirmed");
+  assert.ok(activeTools.includes("pi_tg_send_file"), "minimal: the tool is re-added");
+
+  // /tg:unpair → the tool is dropped
+  await tgUnpairCommand!.handler("", fakeCtx);
+  assert.ok(!activeTools.includes("pi_tg_send_file"), "unpaired: the tool is dropped");
+});
+test("smoke: inbound compressed photo downloads, writes temp file, and dispatches literal [TextContent, ImageContent]", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  const calls: { method: string; body: unknown; markdown: string }[] = [];
+  let batch = 0;
+  let resolveLongPoll: ((updates: unknown[]) => void) | undefined;
+  globalThis.fetch = (async (url: string, init?: RequestInit): Promise<Response> => {
+    const u = String(url);
+    const method = u.split("/").pop() ?? "";
+    calls.push({ method, body: init?.body, markdown: "" });
+    if (method === "getMe")
+      return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: "Tg", username: "tgb" } }), { status: 200 });
+    if (method === "getFile")
+      return new Response(JSON.stringify({ ok: true, result: { file_id: "photoFileId", file_path: "photos/file_0.jpg", file_unique_id: "u1", file_size: jpegBytes.length } }), { status: 200 });
+    if (u.includes("/file/bot"))
+      return new Response(jpegBytes, { status: 200 });
+    if (method === "getUpdates") {
+      batch++;
+      if (batch === 1)
+        return new Response(JSON.stringify({ ok: true, result: [{
+          update_id: 1,
+          message: { message_id: 1, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hi" },
+        }] }), { status: 200 });
+      return new Promise<Response>((resolve, reject) => {
+        const sig = init?.signal;
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (sig) {
+          if (sig.aborted) onAbort();
+          else sig.addEventListener("abort", onAbort, { once: true });
+        }
+        resolveLongPoll = (updates: unknown[]) => resolve(new Response(JSON.stringify({ ok: true, result: updates }), { status: 200 }));
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const beforeDispatches = contentMessages.length;
+  handlers.get("session_start")!({}, fakeCtx);
+  await waitFor(() => batch >= 2, "owner chat learned");
+  // the owner sends a compressed photo with the literal caption "/login broken"
+  await waitFor(() => batch >= 2, "batch issued");
+  resolveLongPoll!([{
+    update_id: 2,
+    message: {
+      message_id: 700,
+      date: 1,
+      chat: { id: 42, type: "private" },
+      from: { id: 123456, is_bot: false, first_name: "O" },
+      caption: "/login broken",
+      photo: [{ file_id: "photoFileId", file_unique_id: "u1", width: 90, height: 90 }],
+    },
+  }]);
+  await waitFor(
+    () => contentMessages.slice(beforeDispatches).some((m) => Array.isArray(m.content) && (m.content as unknown[]).length === 2),
+    "photo dispatched",
+  );
+  const dispatched = contentMessages.slice(beforeDispatches).find((m) => Array.isArray(m.content) && (m.content as unknown[]).length === 2)!;
+  const [textPart, imagePart] = dispatched.content as [{ type: string; text: string }, { type: string; data: string; mimeType: string }];
+  assert.equal(textPart.type, "text");
+  assert.equal(dispatched.opts && (dispatched.opts as { expandPromptTemplates?: boolean }).expandPromptTemplates, false, "literal caption dispatch");
+  const m = /^\/login broken\n\n\[Attached image: (.*)\]$/.exec(textPart.text);
+  assert.ok(m, `text is caption + attachment line: ${textPart.text}`);
+  assert.equal(imagePart.type, "image");
+  assert.equal(imagePart.mimeType, "image/jpeg");
+  const persisted = readFileSync(m![1]!);
+  assert.deepEqual([...persisted], [...jpegBytes], "the persisted file holds the downloaded bytes");
+  assert.equal(imagePart.data, Buffer.from(jpegBytes).toString("base64"), "the image part carries the same bytes");
+});
+test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped files in m1", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const fileDir = mkdtempSync(join(tmpdir(), "pi-tg-smoke-out-"));
+  const validPath = join(fileDir, "shot.png");
+  writeFileSync(validPath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const missingPath = join(fileDir, "missing.png");
+  const calls: { method: string; body: unknown; markdown: string; id?: number }[] = [];
+  const wire = scriptedWire(calls);
+  handlers.get("session_start")!({}, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 2, "owner chat learned");
+
+  // drive an agent run — the mirror is in the work phase
+  handlers.get("agent_start")!();
+  await waitFor(() => calls.some((c) => c.method === "sendRichMessageDraft"), "draft spawn");
+  // call the tool with one valid + one missing path
+  const tool = registeredTools.find((t) => t.name === "pi_tg_send_file")!;
+  const result = (await tool.execute("call-1", { paths: [validPath, missingPath] }, undefined, undefined, fakeCtx)) as { content: { type: string; text: string }[]; isError?: boolean };
+  assert.notEqual(result.isError, true, "the tool resolves without error — skipped files log ⚠️ instead");
+  assert.match(result.content[0]!.text, /Queued for Telegram delivery/);
+
+  handlers.get("message_start")!({ message: { role: "assistant", content: [] } });
+  handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "The answer is 42." }], stopReason: "stop" } });
+  await waitFor(() => calls.some((c) => c.method === "sendDocument"), "m3 on the wire");
+
+  const richSends = calls.filter((c) => c.method === "sendRichMessage");
+  const m1 = richSends.find((c) => c.markdown.includes("⚠️"))!;
+  assert.ok(m1, "m1 carries the ⚠️ warning");
+  assert.ok(m1.markdown.includes("missing.png"), `m1 names the missing file (got: ${m1.markdown})`);
+  assert.ok(m1.markdown.includes("file not found"), "m1 carries the skip reason");
+  const m2 = richSends.find((c) => c.markdown.includes("The answer is 42."))!;
+  assert.ok(m2, "m2 is the answer");
+  const m3 = calls.find((c) => c.method === "sendDocument")!;
+  assert.ok(m3, "m3 sent");
+  const doc = (m3.body as FormData).get("document") as File | null;
+  assert.ok(doc, "the m3 FormData carries a document part");
+  assert.equal(doc!.name, "shot.png", "the attachment is the valid file");
+  // the message id is persisted in the config file
+  await waitFor(() => {
+    const persisted = JSON.parse(readFileSync(cfgPath, "utf-8")) as { sentMessageIds?: number[] };
+    return (persisted.sentMessageIds ?? []).includes(m3.id!);
+  }, "m3's message_id persisted");
 });
