@@ -1,6 +1,6 @@
 # Bidirectional Image & File Attachment Support Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Add inbound compressed photo support (`Telegram → Pi`) and an outbound unmodified file attachment tool `pi_tg_send_file` (`Pi → Telegram`) to `pi-tg`.
 
@@ -58,7 +58,7 @@
     export function stageLocalFile(rawPath: string, cwd: string, maxFileBytes: number): StageFileResult;
     ```
 
-- [ ] **Step 1: Write failing tests in `tests/files.test.ts` and `tests/config.test.ts`**
+- [x] **Step 1: Write failing tests in `tests/files.test.ts` and `tests/config.test.ts`**
 
 Add tests in `tests/config.test.ts` asserting `DEFAULTS.maxFileBytes === 50 * 1024 * 1024` and `sanitize({ maxFileBytes: 100 })` falls back to default while `sanitize({ maxFileBytes: 200 * 1024 * 1024 }).maxFileBytes === 200 * 1024 * 1024`.
 
@@ -74,12 +74,12 @@ Create `tests/files.test.ts` with tests covering:
   - file exceeding `maxFileBytes` → `{ ok: false }` with `"exceeds Telegram limit"` in `reason`;
   - valid `.png` / `.pdf` / `.zip` → `{ ok: true, file: { bytes, filename }, resolvedPath }`.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run (timeout 30s): `node --test tests/files.test.ts tests/config.test.ts`
 Expected: FAIL (`Cannot find module '../src/files.ts'` and missing `maxFileBytes`).
 
-- [ ] **Step 3: Implement `maxFileBytes` in `src/config.ts` and `src/files.ts`**
+- [x] **Step 3: Implement `maxFileBytes` in `src/config.ts` and `src/files.ts`**
 
 In `src/config.ts`: add `maxFileBytes: number` to `TelegramConfig`, `maxFileBytes: 50 * 1024 * 1024` to `DEFAULTS`, and `maxFileBytes: clampInt(obj.maxFileBytes, DEFAULTS.maxFileBytes, 1024 * 1024, 2000 * 1024 * 1024)` in `sanitize()`.
 
@@ -88,12 +88,12 @@ In `src/files.ts`:
 - `saveInboundPhoto`: infer `{ mimeType, ext } = sniffImageMime(bytes)`, write `join(dir, `photo-${chatId}-${messageId}.${ext}`)` with `{ mode: 0o600 }`, return `{ path, mimeType, base64: Buffer.from(bytes).toString("base64") }`.
 - `stageLocalFile`: trim `rawPath`, strip a single leading `@`, resolve via `resolve(cwd, cleaned)`, `statSync` + `readFileSync` inside `try/catch` returning the exact `StageFileResult` union above (`displayPath` = cleaned input or `basename`).
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run (timeout 30s): `npx tsc --noEmit; node --test tests/files.test.ts tests/config.test.ts tests/boundary.test.ts`
 Expected: PASS (`# fail 0`).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/config.ts src/files.ts tests/config.test.ts tests/files.test.ts
@@ -134,7 +134,7 @@ git commit -m "feat: add cross-platform temp dir, file staging helpers, and maxF
     - `PiLike.sendUserMessage(content: string | ({ type: "text"; text: string } | PiImageInput)[], opts?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean }): void;`
     - `ClientLike` gains optional `sendDocument?` and `sendMediaGroup?` (optional so existing `ClientLike` test literals in `tests/wiring.test.ts` stay valid).
 
-- [ ] **Step 1: Write failing tests in `tests/telegram-client.test.ts` and `tests/wiring.test.ts`**
+- [x] **Step 1: Write failing tests in `tests/telegram-client.test.ts` and `tests/wiring.test.ts`**
 
 Update `tests/fake-fetch.ts` so `ScriptedResponse` supports optional `rawBytes?: Uint8Array` with `arrayBuffer: async () => r.rawBytes!.buffer.slice(r.rawBytes!.byteOffset, r.rawBytes!.byteOffset + r.rawBytes!.byteLength)`.
 
@@ -153,12 +153,12 @@ In `tests/wiring.test.ts`, add tests for:
   - without `images` → passes plain string `"hi"` and `{ expandPromptTemplates: true }` (existing behavior preserved);
   - with `images: [{ type: "image", data: "abc", mimeType: "image/jpeg" }]` (`"now"` and `"steer"`) → passes `[{ type: "text", text: "hi" }, { type: "image", data: "abc", mimeType: "image/jpeg" }]` and `expandPromptTemplates: false` (plus `deliverAs: "steer"` on steer).
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run (timeout 30s): `node --test tests/telegram-client.test.ts tests/wiring.test.ts`
 Expected: FAIL (missing methods on `TelegramClient` and `Out`).
 
-- [ ] **Step 3: Implement client methods, `makeOut.sendFiles`, `makeTelegramPi.sendPrompt`, and `FakeOut` / `FakePi` updates**
+- [x] **Step 3: Implement client methods, `makeOut.sendFiles`, `makeTelegramPi.sendPrompt`, and `FakeOut` / `FakePi` updates**
 
 In `src/telegram-client.ts`:
 - Add a private `callMultipart(method: string, buildForm: () => FormData): Promise<unknown>` sharing `call`'s JSON response + `429` retry loop (`MAX_429_RETRIES`), calling `buildForm()` fresh per attempt with `{ method: "POST", body: buildForm() }` (no manual `content-type` header).
@@ -167,12 +167,12 @@ In `src/telegram-client.ts`:
 In `src/session-bridge.ts`, `src/wiring.ts`, and `tests/fake-pi.ts`:
 - Update `Out`, `TelegramPi`, `makeOut`, `makeTelegramPi`, `FakeOut` (add `sendFiles` + `files?: OutFile[]` on `FakeOutCall` with `sendFilesFailsWith?: Error`), and `FakePi` (`sentPrompts: { text: string; deliverAs: "now" | "steer"; images?: PiImageInput[] }[]`).
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run (timeout 30s): `npx tsc --noEmit; node --test tests/telegram-client.test.ts tests/wiring.test.ts tests/boundary.test.ts`
 Expected: PASS (`# fail 0`).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/telegram-client.ts src/session-bridge.ts src/wiring.ts tests/fake-fetch.ts tests/fake-pi.ts tests/telegram-client.test.ts tests/wiring.test.ts
@@ -194,7 +194,7 @@ git commit -m "feat: add Telegram file upload/download methods and Out.sendFiles
   - `src/router.ts`: `TgAction` union variant `{ kind: "photoPrompt"; chatId: number; messageId: number; fileId: string; caption?: string }`
   - `src/session-bridge.ts`: `BridgeDeps.downloadPhoto?: (fileId: string, chatId: number, messageId: number) => Promise<{ path: string; mimeType: string; base64: string }>`
 
-- [ ] **Step 1: Write failing tests in `tests/router.test.ts` and `tests/bridge-photos.test.ts`**
+- [x] **Step 1: Write failing tests in `tests/router.test.ts` and `tests/bridge-photos.test.ts`**
 
 In `tests/router.test.ts`, add tests covering:
 - Owner sends `photo` with 3 `PhotoSize` entries + caption `"/status bar overlaps"` → `{ kind: "photoPrompt", chatId, messageId, fileId: <last PhotoSize.file_id>, caption: "/status bar overlaps" }` (never routed as `/status` command, never routed to `plainAnswer` / `isDialogMessage`).
@@ -210,12 +210,12 @@ Create `tests/bridge-photos.test.ts` covering:
 - Manual compaction in progress → replies `"🗜 Compaction already in progress — resend your prompt after it finishes"`, does **not** call `downloadPhoto` or `pi.sendPrompt`.
 - `downloadPhoto` rejects (e.g. missing `file_path` / network error) → `onPromptAccepted` is **not** called (`0` draft calls), `pi.sendPrompt` is not called, and `⚠️ <error>` is sent to Telegram *(Review Focus #4)*.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run (timeout 30s): `node --test tests/router.test.ts tests/bridge-photos.test.ts`
 Expected: FAIL (`route` returns `{ kind: "ignore" }` on photos; `photoPrompt` unhandled in `SessionBridge`).
 
-- [ ] **Step 3: Implement `photoPrompt` in `src/router.ts` and `src/session-bridge.ts`**
+- [x] **Step 3: Implement `photoPrompt` in `src/router.ts` and `src/session-bridge.ts`**
 
 In `src/router.ts`:
 - Add `{ kind: "photoPrompt"; chatId: number; messageId: number; fileId: string; caption?: string }` to `TgAction`.
@@ -229,12 +229,12 @@ In `src/session-bridge.ts`:
 - Add `downloadPhoto` to `BridgeDeps`.
 - Add `case "photoPrompt"` in `SessionBridge.handle`: run the `this.compactState` gate (identical to `case "prompt"`), require `this.deps.downloadPhoto`, await `downloadPhoto(action.fileId, action.chatId, action.messageId)`, call `this.deps.onPromptAccepted?.()`, build `text` (`action.caption ? `${action.caption}\n\n[Attached image: ${dl.path}]` : `[Attached image: ${dl.path}]``), dispatch `pi.sendPrompt(text, busy ? "steer" : "now", [{ type: "image", data: dl.base64, mimeType: dl.mimeType }])`, and if `busy` send `"⚡️ Message queued"`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run (timeout 30s): `npx tsc --noEmit; node --test tests/router.test.ts tests/bridge-photos.test.ts tests/boundary.test.ts`
 Expected: PASS (`# fail 0`).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/router.ts src/session-bridge.ts tests/router.test.ts tests/bridge-photos.test.ts
@@ -257,7 +257,7 @@ git commit -m "feat: route and dispatch inbound compressed Telegram photos to Pi
   warnFileSkipped(displayPath: string, reason: string): void;
   ```
 
-- [ ] **Step 1: Write failing tests in `tests/mirror-files.test.ts`**
+- [x] **Step 1: Write failing tests in `tests/mirror-files.test.ts`**
 
 Create `tests/mirror-files.test.ts` (using `makeMirrorDeps` from `./mirror-helpers.ts`) covering:
 - **Clean end (`full`) with 2 staged files + answer text:** sends `m1` (`sendRich`, `disableNotification: true`) → `m2` (`sendRich` answer, `disableNotification: true`) → `m3` (`sendFiles` with 2 files, `disableNotification: false`).
@@ -271,12 +271,12 @@ Create `tests/mirror-files.test.ts` (using `makeMirrorDeps` from `./mirror-helpe
   - `pauseForDialog()` / `moveDraftToBottom()` mid-run → `stagedFiles` survive and send at final `finalize()`.
 - **Wire `400` on `sendFiles`:** `m1` and `m2` remain delivered, `sendFiles` does not retry on `400`, and `Mirror` sends plain `⚠️ File attachment rejected by Telegram: <description>` (`parseMode: null`).
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run (timeout 30s): `node --test tests/mirror-files.test.ts`
 Expected: FAIL (`stageFile` / `warnFileSkipped` not defined on `Mirror`).
 
-- [ ] **Step 3: Implement `stageFile`, `warnFileSkipped`, `fileWarning` log block, and `m3` delivery in `src/mirror.ts`**
+- [x] **Step 3: Implement `stageFile`, `warnFileSkipped`, `fileWarning` log block, and `m3` delivery in `src/mirror.ts`**
 
 In `src/mirror.ts`:
 - Add `{ type: "fileWarning"; text: string }` to `LogBlock`; in `mirrorBlocks`, render it as `{ type: "paragraph", text: `⚠️ ${b.text}` }`. (`blocksForLevel` keeps `minimal` as `b.type === "narration"` only.)
@@ -295,12 +295,12 @@ In `src/mirror.ts`:
     5. Return.
   - In the single-message branch below (`minimal` or clean tool-only with 0 files): pass `disableNotification: this.endKind === "stop" || files.length > 0`, then if `files.length > 0` await `this.sendFilesPersistent(chatId, files, { disableNotification: false })`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run (timeout 30s): `npx tsc --noEmit; node --test tests/mirror-*.test.ts tests/boundary.test.ts`
 Expected: PASS (`# fail 0`).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mirror.ts tests/mirror-files.test.ts
@@ -320,7 +320,7 @@ git commit -m "feat: stage outbound files on Mirror with m1 warnings and post-m2
 - Consumes: `ensureTempDir`, `saveInboundPhoto`, `stageLocalFile` (`src/files.ts`), `Mirror.stageFile` / `Mirror.warnFileSkipped` (`src/mirror.ts`), `BridgeDeps.downloadPhoto` (`src/session-bridge.ts`)
 - Produces: Registered `pi_tg_send_file` tool on `ExtensionAPI`, `syncToolVisibility()` lifecycle sync, live inbound/outbound wiring in `index.ts`.
 
-- [ ] **Step 1: Write failing end-to-end smoke tests in `tests/index-smoke.test.ts`**
+- [x] **Step 1: Write failing end-to-end smoke tests in `tests/index-smoke.test.ts`**
 
 Extend the fake `pi` harness in `tests/index-smoke.test.ts` to capture:
 - `registeredTools` (`registerTool`),
@@ -340,12 +340,12 @@ Add 3 end-to-end tests at the bottom of `tests/index-smoke.test.ts`:
    - Create one valid file (`shot.png`) and reference one missing file (`missing.png`) in a `pi_tg_send_file.execute(...)` call during an agent run.
    - Asserts `execute` resolved `isError` falsy (`"Queued for Telegram delivery."`), wire received `m1` (`sendRichMessage` containing `⚠️ missing.png: file not found`), `m2` (`sendRichMessage` answer), and `m3` (`sendDocument` `FormData` carrying `shot.png`), and `m3`'s `message_id` was persisted in `pi-tg.json` `sentMessageIds`.
 
-- [ ] **Step 2: Run smoke test to verify it fails**
+- [x] **Step 2: Run smoke test to verify it fails**
 
 Run (timeout 30s): `node --test tests/index-smoke.test.ts`
 Expected: FAIL (`pi_tg_send_file` not registered; `photoPrompt` not dispatched in `index.ts`).
 
-- [ ] **Step 3: Implement `index.ts` wiring and update `docs/development.md` + `README.md`**
+- [x] **Step 3: Implement `index.ts` wiring and update `docs/development.md` + `README.md`**
 
 In `index.ts`:
 - Lazily allocate `let tempDir: string | undefined; const getTempDir = () => (tempDir ??= ensureTempDir({ fallbackRoot: CFG.agentDir }));`.
@@ -370,12 +370,12 @@ In `index.ts`:
 
 Update `docs/development.md` (add `src/files.ts` row to module table) and `README.md` (document sending compressed photos to Pi and receiving lossless screenshots/files via `pi_tg_send_file`).
 
-- [ ] **Step 4: Run full verification suite**
+- [x] **Step 4: Run full verification suite**
 
 Run (timeout 60s): `npx tsc --noEmit; node --test`
 Expected: `tsc` exits 0 with no output; `node --test` passes all test files (`# fail 0`), including `tests/boundary.test.ts`, `tests/index-reload.test.ts`, and `tests/index-smoke.test.ts`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add index.ts docs/development.md README.md tests/index-smoke.test.ts
