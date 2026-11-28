@@ -17,7 +17,7 @@ fallback).
 **Tech Stack:** Node ≥ 22.18 native TS type-stripping, `node --test` (node:test),
 zero runtime deps, Bot API 10.2/10.3.
 
-**Design doc (validated):** `docs/plans/2026-08-31-rich-messages-design.md` —
+**Design doc (validated):** `docs/superpowers/specs/2026-08-31-rich-messages-design.md` —
 read it first; this plan implements it without deviation.
 
 ## Context

@@ -1,7 +1,7 @@
 # pi-tg Implementation Plan
 
 > **REQUIRED SUB-SKILL:** Use the executing-plans skill to implement this plan task-by-task.
-> Design spec: `docs/plans/2026-08-29-pi-tg-design.md` (this plan implements it; where they conflict, this plan wins and the conflict is noted inline).
+> Design spec: `docs/superpowers/specs/2026-08-29-pi-tg-design.md` (this plan implements it; where they conflict, this plan wins and the conflict is noted inline).
 
 **Goal:** A pi extension that bridges a local Pi Coding Agent (TUI process) to Telegram via Bot API long polling, so the phone and the terminal are co-clients of the same live session.
 

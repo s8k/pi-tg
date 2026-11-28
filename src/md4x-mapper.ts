@@ -1,6 +1,6 @@
 /**
  * md4x AST → TgBlock/TgRichText mapper (parser migration T3–T6,
- * docs/plans/2026-10-07-md4x-parser-migration.md).
+ * docs/superpowers/plans/2026-10-07-md4x-parser-migration.md).
  *
  * Replaces the hand-rolled regex-pass parser in rich-blocks.ts (the
  * inlineToRichText passes + parseTagged + the mdToBlocks line loop). md4x

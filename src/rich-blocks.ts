@@ -2,7 +2,7 @@
  * rich-blocks.ts — pure blocks-tier (InputRichBlock) types + converters + pipeline.
  *
  * Source of truth: live Bot API docs (core.telegram.org/bots/api) + Task 0
- * spike results (docs/plans/2026-10-03-blocks-mirroring.md, 2026-10-04):
+ * spike results (docs/superpowers/plans/2026-10-03-blocks-mirroring.md, 2026-10-04):
  *  - link entity is { type: "url", text, url } (href 400s; anchor_link is for internal anchors)
  *  - table cells must be RichText entity OBJECTS (bare strings 400); is_bordered for borders;
  *    header cells add is_header: true (live-verified 2026-10-05: distinct header background)
