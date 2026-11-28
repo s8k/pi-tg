@@ -76,6 +76,7 @@ import type { OutputLevel, TelegramConfig } from "./config.ts";
 import { RICH_CAP, DRAFT_TAIL_CAP, escapeHtml, toolArgsJson, extractWhy, chunkText, type ToolState } from "./markdown.ts";
 import { mdToBlocks, foldBlocks, tailBlocks, chunkBlocks, blocksToPlainText, blocksLen, blockCount, type TgBlock } from "./rich-blocks.ts";
 import { TgError } from "./telegram-client.ts";
+import type { OutFile } from "./files.ts";
 
 export interface MirrorMessage {
   role?: string;
@@ -105,7 +106,8 @@ export type LogBlock =
       errorText?: string;
     }
   | { type: "prompt"; text: string } // user follow-ups while running (ui_prompt)
-  | { type: "agentError"; text: string }; // provider/API failures, in the order they happened
+  | { type: "agentError"; text: string } // provider/API failures, in the order they happened
+  | { type: "fileWarning"; text: string }; // a skipped outbound attachment (staged file that failed validation)
 
 /** The bottom line of the mirror message (its LAST block). */
 export type BottomLine =
@@ -236,6 +238,7 @@ export function mirrorBlocks(log: LogBlock[], opts: { tail?: string; bottom: Bot
     // narration is LLM text → full markdown conversion (plan spec: "narration →
     // mdToBlocks(text)"). prompt/agentError are short bot strings → raw paragraph.
     else if (b.type === "narration") parts.push(...mdToBlocks(b.text, { heal }));
+    else if (b.type === "fileWarning") parts.push({ type: "paragraph", text: `⚠️ ${b.text}` });
     else parts.push({ type: "paragraph", text: b.type === "agentError" ? `⚠️ error: ${b.text}` : b.text });
     if (b.type === "agentError" && (i < log.length - 1 || tail.length > 0 || bottomText !== "")) parts.push({ type: "divider" });
   });
@@ -450,6 +453,14 @@ export class Mirror {
   }
   /** The in-flight message's text — rendered between the log and the spinner. */
   private tail = "";
+  /**
+   * Outbound files staged by the pi_tg_send_file tool during THIS run (deduped
+   * by resolved path, in call order). Sent as m3 at finalize (clean end only);
+   * cleared at onAgentStart (fresh runs), onPromptAccepted and finalize's
+   * finally; preserved across provider auto-retry carryover and mid-run
+   * dialog/queued segments.
+   */
+  private stagedFiles: { file: OutFile; key: string }[] = [];
   private endKind: "clean" | "stop" | "error" | undefined;
   /**
    * The HTML-escaped errorMessage of the run's error end — its bottom line
@@ -562,6 +573,7 @@ export class Mirror {
       // log holds the auto-compact narration of THIS pending run, already
       // visible in the draft the user has been watching.
       this.log = [];
+      this.stagedFiles = [];
       this.resetRunUsage();
     }
     this.tail = "";
@@ -658,6 +670,7 @@ export class Mirror {
   onPromptAccepted(): void {
     if (this.phase === "work") return; // steer: the live run already owns its draft
     this.log = [];
+    this.stagedFiles = [];
     this.resetRunUsage();
     this.tail = "";
     this.endKind = undefined;
@@ -680,6 +693,30 @@ export class Mirror {
     this.phase = "work";
     this.draftId = 0; // force startRunDraft to spawn a fresh draft id
     this.startRunDraft();
+  }
+
+  /**
+   * Stage an outbound file for this run (the pi_tg_send_file tool): the file
+   * is held in memory and sent as m3 (message 3) at finalize — DEDUPED by
+   * resolved path within the run (a second call for the same path is ignored).
+   * Mute level never stages: nothing would be visible.
+   */
+  stageFile(file: OutFile, key: string): void {
+    if (this.deps.cfg.level === "mute") return;
+    if (this.stagedFiles.some((s) => s.key === key)) return;
+    this.stagedFiles.push({ file, key });
+  }
+
+  /**
+   * Log a skipped outbound attachment (the pi_tg_send_file tool reports
+   * invalid/oversized files): the ⚠️ line joins the work log (rendered in the
+   * live draft and m1 at full level) and is invisible at minimal — never a
+   * tool error, never a send failure.
+   */
+  warnFileSkipped(displayPath: string, reason: string): void {
+    if (this.deps.cfg.level === "mute") return;
+    this.log.push({ type: "fileWarning", text: `${displayPath}: ${reason}` });
+    if (this.phase === "work") this.requestUpdate();
   }
 
   // ─────────────────────────── message stream ───────────────────────────
@@ -1018,20 +1055,28 @@ export class Mirror {
           : this.endKind === "error"
             ? { kind: "error", text: this.endError ?? "" }
             : { kind: "aborted" };
-      if (this.endKind === "clean" && this.tail.trim() && this.deps.cfg.level === "full") {
+      // Outbound attachments: only a CLEAN end delivers them (a stop/error end
+      // drops everything staged — the user sees the end message, not the files).
+      const files = this.endKind === "clean" ? this.stagedFiles.map((s) => s.file) : [];
+      if (this.endKind === "clean" && this.deps.cfg.level === "full" && (this.tail.trim() !== "" || files.length > 0)) {
         // step 1 — the completed state in the draft. Awaited so the client sees
         // it before step 2 replaces the draft. Best effort: runDraftOnce
         // swallows failures (429/400) — the persistent messages still go out.
         if (this.draftId)
           await this.runDraftOnce(this.draftId, this.draftContent(bottom), false /* no Stop button — the run is over */);
         // step 2 — m1: the work log + the Completed marker (the answer is cut).
-        // SILENT: the notification belongs to the final answer (m2) only.
+        // SILENT: the notification belongs to the final answer (m2)/attachments (m3) only.
         await this.sendPersistent(chatId, mirrorBlocks(this.log, { bottom, tokens: this.runTokens() }), { disableNotification: true });
-        // step 3 — m2: the final answer, its own message — the only send that notifies.
-        await this.sendPersistent(chatId, mdToBlocks(this.tail));
+        // step 3 — m2: the final answer, its own message. SILENT when m3
+        // notifies (the attachments' notification is the one the user feels).
+        if (this.tail.trim())
+          await this.sendPersistent(chatId, mdToBlocks(this.tail), { disableNotification: files.length > 0 });
+        // step 4 — m3: the staged files — the one send that notifies.
+        if (files.length > 0)
+          await this.sendFilesPersistent(chatId, files, { disableNotification: false });
         return;
       }
-      // minimal (or a clean end with no answer) = ONE persistent message:
+      // minimal (or a clean end with no answer and no files) = ONE persistent message:
       // filtered blocks + tail + the end's bottom line. Same mechanics and
       // notification rules as full — only the block filter changes by level.
       const log = blocksForLevel(this.deps.cfg.level, this.log);
@@ -1040,13 +1085,16 @@ export class Mirror {
       if (blocks.length > 0)
         // D4: a stop end's message is SILENT (no notification) — an error end
         // notifies (the error is the final word the user must see).
-        await this.sendPersistent(chatId, blocks, { disableNotification: this.endKind === "stop" });
+        await this.sendPersistent(chatId, blocks, { disableNotification: this.endKind === "stop" || files.length > 0 });
+      if (files.length > 0)
+        await this.sendFilesPersistent(chatId, files, { disableNotification: false });
     } finally {
       // Every exit path (mute level, no chat, sends done, sends threw after all
       // retries) releases the settlement waiters — a hung promise would hang
       // the bridge's poll loop forever.
       settle?.();
       this.draftId = 0; // no live draft anymore — the next run gets a fresh id
+      this.stagedFiles = []; // nothing staged survives the run — fresh runs start empty
     }
   }
 
@@ -1096,6 +1144,37 @@ export class Mirror {
       }
     }
     throw lastErr;
+  }
+
+  /**
+   * m3 — the staged attachments: the one send that notifies. Same 3-attempt
+   * backoff discipline as sendPersistent (429 retryAfter honored). A 400
+   * (the server rejected the files — the same content cannot heal) is NOT
+   * retried: the user gets a plain ⚠️ line instead of m3, and the m1/m2
+   * messages already delivered are preserved.
+   */
+  private async sendFilesPersistent(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<void> {
+    const { out } = this.deps;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= PERSIST_ATTEMPTS; attempt++) {
+      if (attempt > 1) {
+        const retryAfter = lastErr instanceof TgError ? lastErr.retryAfter : undefined;
+        const delay = Math.max(RETRY_BACKOFF_MS[attempt - 2], retryAfter != null ? retryAfter * 1000 : 0);
+        await this.sleep(delay);
+      }
+      try {
+        await out.sendFiles(chatId, files, opts);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (err instanceof TgError && err.code === 400) {
+          const description = err.description ?? "unknown error";
+          await out.send(chatId, `⚠️ File attachment rejected by Telegram: ${description}`, { parseMode: null });
+          return;
+        }
+      }
+    }
+    throw lastErr; // m1/m2 stand; the error surfaces via the caller's catch (mirror error notify)
   }
 
   private sleep(ms: number): Promise<void> {
