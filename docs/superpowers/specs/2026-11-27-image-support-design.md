@@ -1,6 +1,6 @@
 # Design: Bidirectional Image & File Attachment Support (Pilot)
 
-Date: 2026-11-27 · Issue: [#15](https://github.com/s8k/pi-tg/issues/15) · Branch: `s8k/image-support`
+Date: 2026-11-27 · Issue: [#15](https://github.com/s8k/pi-tg/issues/15) · Branch: `feat/image-support`
 
 ## Intent & Why
 
