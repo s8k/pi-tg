@@ -9,6 +9,7 @@ import { SessionBridge } from "../src/session-bridge.ts";
 import { FakeOut, FakePi } from "./fake-pi.ts";
 import { makeDeps, lastSend } from "./helpers.ts";
 import type { BridgeDeps } from "../src/session-bridge.ts";
+import type { PiModel } from "../src/thinking.ts";
 
 interface PhotoSetup {
   pi: FakePi;
@@ -18,8 +19,8 @@ interface PhotoSetup {
   dlCalls: [string, number, number][];
 }
 
-function setup(opts: { busy?: boolean } = {}): PhotoSetup {
-  const pi = new FakePi({ busy: opts.busy ?? false });
+function setup(opts: { busy?: boolean; model?: PiModel } = {}): PhotoSetup {
+  const pi = new FakePi({ busy: opts.busy ?? false, model: opts.model });
   const out = new FakeOut();
   const deps = makeDeps(pi.build(), out);
   const dlCalls: [string, number, number][] = [];
@@ -27,7 +28,7 @@ function setup(opts: { busy?: boolean } = {}): PhotoSetup {
   deps.onPromptAccepted = () => { accepted++; };
   deps.downloadPhoto = async (fileId: string, chatId: number, messageId: number) => {
     dlCalls.push([fileId, chatId, messageId]);
-    return { path: "inbound.jpg", mimeType: "image/jpeg", base64: "QUJD" };
+    return { path: "/tmp/pi-tg-x/photo-7-10.jpg", mimeType: "image/jpeg", base64: "QUJD" };
   };
   return { pi, out, deps, onPromptAcceptedCalls: () => accepted, dlCalls };
 }
@@ -35,33 +36,44 @@ function setup(opts: { busy?: boolean } = {}): PhotoSetup {
 test("photoPrompt (idle, caption): download → onPromptAccepted → sendPrompt with image, no queued ack", async () => {
   const { pi, out, deps, onPromptAcceptedCalls, dlCalls } = setup();
   const bridge = new SessionBridge(deps);
-  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 42, fileId: "file-123", caption: "/status bar overlaps" });
-  assert.deepEqual(dlCalls, [["file-123", 7, 42]], "downloadPhoto receives (fileId, chatId, messageId)");
+  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 10, fileId: "file-123", caption: "Fix button" });
+  assert.deepEqual(dlCalls, [["file-123", 7, 10]], "downloadPhoto receives (fileId, chatId, messageId)");
   assert.equal(onPromptAcceptedCalls(), 1, "T6 early draft hook fires");
   const p = pi.sentPrompts[0]!;
-  assert.equal(p.text, "/status bar overlaps", "the literal caption is the prompt text — never command-parsed");
+  assert.equal(p.text, "Fix button\n\n[Attached image: /tmp/pi-tg-x/photo-7-10.jpg]", "the literal caption is the prompt text, never command-parsed");
   assert.equal(p.deliverAs, "now");
   assert.deepEqual(p.images, [{ type: "image", data: "QUJD", mimeType: "image/jpeg" }]);
   const sends = out.calls.filter((c) => c.kind === "send");
   assert.equal(sends.length, 0, "no queued-ack send while idle");
 });
 
+test("photoPrompt (idle, no caption): prompt text is the attachment line only", async () => {
+  const { pi, deps } = setup();
+  const bridge = new SessionBridge(deps);
+  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 11, fileId: "f" });
+  const p = pi.sentPrompts[0]!;
+  assert.equal(p.text, "[Attached image: /tmp/pi-tg-x/photo-7-10.jpg]");
+  assert.deepEqual(p.images, [{ type: "image", data: "QUJD", mimeType: "image/jpeg" }]);
+});
+
 test("photoPrompt (busy): steer + ⚡️ Message queued ack", async () => {
   const { pi, out, deps } = setup({ busy: true });
   const bridge = new SessionBridge(deps);
-  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 1, fileId: "f", caption: "hi" });
+  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 1, fileId: "f", caption: "Fix button" });
   const p = pi.sentPrompts[0]!;
-  assert.equal(p.text, "hi");
+  assert.equal(p.text, "Fix button\n\n[Attached image: /tmp/pi-tg-x/photo-7-10.jpg]");
   assert.equal(p.deliverAs, "steer");
   assert.equal(lastSend(out), "⚡️ Message queued");
 });
 
-test("photoPrompt without caption: literal default text + image", async () => {
-  const { pi, deps } = setup();
+test("photoPrompt with a text-only model: still dispatches the path text and the image part", async () => {
+  const { pi, deps } = setup({
+    model: { id: "qwen", name: "Qwen", provider: "local", reasoning: false },
+  });
   const bridge = new SessionBridge(deps);
-  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 9, fileId: "f" });
+  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 1, fileId: "f", caption: "hi" });
   const p = pi.sentPrompts[0]!;
-  assert.equal(p.text, "Photo attached");
+  assert.equal(p.text, "hi\n\n[Attached image: /tmp/pi-tg-x/photo-7-10.jpg]");
   assert.deepEqual(p.images, [{ type: "image", data: "QUJD", mimeType: "image/jpeg" }]);
 });
 
@@ -80,9 +92,9 @@ test("photoPrompt download failure: ⚠️ message, no onPromptAccepted, no send
 });
 
 test("photoPrompt while a manual compaction is in flight: B6 rejection, no download, no prompt", async () => {
-  const { pi, out, deps, onPromptAcceptedCalls, dlCalls } = setup({ busy: true });
+  const { pi, out, deps, onPromptAcceptedCalls, dlCalls } = setup();
   const bridge = new SessionBridge(deps);
-  await bridge.dispatch({ kind: "compact", chatId: 7 }); // idle path → sets compactState
+  await bridge.dispatch({ kind: "compact", chatId: 7 }); // sets compactState
   await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 1, fileId: "f", caption: "hi" });
   assert.equal(lastSend(out), "🗜 Compaction already in progress — resend your prompt after it finishes");
   assert.equal(dlCalls.length, 0, "the download must never start while compaction is in flight");

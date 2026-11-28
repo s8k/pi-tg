@@ -695,7 +695,10 @@ export class SessionBridge {
         // BEFORE the busy check (a broken ctx must not keep the draft from going out).
         this.deps.onPromptAccepted?.();
         const busy = !pi.isIdle();
-        pi.sendPrompt(action.caption ?? "Photo attached", busy ? "steer" : "now", [
+        const text = action.caption
+          ? `${action.caption}\n\n[Attached image: ${dl.path}]`
+          : `[Attached image: ${dl.path}]`;
+        pi.sendPrompt(text, busy ? "steer" : "now", [
           { type: "image", data: dl.base64, mimeType: dl.mimeType },
         ]);
         if (busy) await out.send(action.chatId, "⚡️ Message queued");
