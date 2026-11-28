@@ -17,6 +17,7 @@ export function makeDeps(pi: TelegramPi, out: FakeOut, cfg: Partial<TelegramConf
       draftHeartbeatMs: 17_000,
       errorSettleMs: 5_000,
       codeFoldLines: 25,
+      maxFileBytes: 50 * 1024 * 1024,
       level: "full",
       mirrorDialogs: true,
       sentMessageIds: [],
