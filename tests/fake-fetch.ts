@@ -8,6 +8,8 @@ export interface CapturedCall {
 export interface ScriptedResponse {
   status: number;
   body: unknown;
+  /** Optional raw bytes — when set, `arrayBuffer()` returns these instead of a JSON body. */
+  rawBytes?: Uint8Array;
 }
 
 type Handler = (url: string, init?: RequestInit) => ScriptedResponse | Promise<ScriptedResponse> | never;
@@ -34,6 +36,7 @@ export function makeFakeFetch(handler?: Handler): {
       ok: r.status >= 200 && r.status < 300,
       status: r.status,
       json: async () => r.body,
+      arrayBuffer: async () => r.rawBytes!.buffer.slice(r.rawBytes!.byteOffset, r.rawBytes!.byteOffset + r.rawBytes!.byteLength),
     } as unknown as Response;
   };
   return { fetchImpl, calls, queue, setHandler: (x) => (h = x) };

@@ -497,3 +497,93 @@ test("pollLoop: a throwing update is contained — error surfaced, batch continu
   assert.equal(offset, 12, "offset advanced past BOTH updates — the bad one cannot wedge the batch");
   assert.equal(String(errors[0]), "Error: handler boom");
 });
+
+test("getFile: POSTs { file_id } and returns the TgFile", async () => {
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { file_id: "f1", file_path: "photos/file_0.jpg" } } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  const f = await c.getFile("f1");
+  assert.equal(f.file_id, "f1");
+  assert.equal(f.file_path, "photos/file_0.jpg");
+  assert.equal(ff.calls[0].url, "https://api.telegram.org/botT/getFile");
+  assert.equal(ff.calls[0].init?.method, "POST");
+  assert.deepEqual(JSON.parse(String(ff.calls[0].init?.body ?? "{}")), { file_id: "f1" });
+});
+
+test("downloadFile: GETs the file URL and returns the exact bytes", async () => {
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9, 1, 2, 3]);
+  const ff = makeFakeFetch(() => ({ status: 200, body: undefined, rawBytes: bytes }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  const out = await c.downloadFile("photos/file_0.jpg");
+  assert.deepEqual(new Uint8Array(out), bytes);
+  assert.equal(ff.calls[0].url, "https://api.telegram.org/file/botT/photos/file_0.jpg");
+  assert.equal(ff.calls[0].init?.method, "GET");
+});
+
+test("downloadFile: HTTP 404 → TgError(\"downloadFile\", 404)", async () => {
+  const ff = makeFakeFetch(() => ({ status: 404, body: { ok: false, error_code: 404, description: "Not Found" } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await assert.rejects(
+    c.downloadFile("photos/gone.jpg"),
+    (e: unknown) => e instanceof TgError && e.method === "downloadFile" && e.code === 404,
+  );
+});
+
+test("downloadFile: fetch rejection → TgNetworkError(\"downloadFile\")", async () => {
+  const ff = makeFakeFetch(() => {
+    throw new Error("ECONNREFUSED");
+  });
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await assert.rejects(c.downloadFile("photos/file_0.jpg"), (e: unknown) => e instanceof TgNetworkError && e.method === "downloadFile");
+});
+
+test("sendDocument: multipart FormData with chat_id + document (no JSON content-type)", async () => {
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 99, chat: { id: 7, type: "private" }, date: 1 } } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  const out = await c.sendDocument(7, { bytes: new Uint8Array([1, 2, 3]), filename: "shot.png", mimeType: "image/png" }, { disableNotification: true });
+  assert.equal(out.message_id, 99);
+  const init = ff.calls[0].init!;
+  assert.equal(init.method, "POST");
+  assert.ok(init.body instanceof FormData, "body is FormData");
+  assert.equal(init.headers?.["content-type" as never], undefined, "no manual JSON content-type header");
+  const form = init.body as FormData;
+  assert.equal(form.get("chat_id"), "7");
+  assert.equal(form.get("disable_notification"), "true");
+  const doc = form.get("document");
+  assert.ok(doc instanceof Blob, "document is a Blob");
+  assert.equal((doc as File).name, "shot.png");
+  assert.equal(doc.type, "image/png");
+});
+
+test("sendDocument: 429 → fresh FormData retried once", async () => {
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 5, chat: { id: 7, type: "private" }, date: 1 } } }));
+  ff.queue.push({ status: 429, body: { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 1 } } });
+  const sleeps: number[] = [];
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl, sleep: async (ms) => { sleeps.push(ms); } });
+  const out = await c.sendDocument(7, { bytes: new Uint8Array([9]), filename: "a.png" });
+  assert.equal(out.message_id, 5);
+  assert.equal(ff.calls.length, 2, "one retry after the 429");
+  assert.deepEqual(sleeps, [1000]);
+  const bodies = ff.calls.map((x) => x.init?.body as FormData);
+  assert.notEqual(bodies[0], bodies[1], "fresh FormData per attempt");
+});
+
+test("sendMediaGroup: multipart FormData with JSON media + f0/f1 parts", async () => {
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: [{ message_id: 1, chat: { id: 7, type: "private" }, date: 1 }, { message_id: 2, chat: { id: 7, type: "private" }, date: 2 }] } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  const out = await c.sendMediaGroup(7, [
+    { bytes: new Uint8Array([1]), filename: "a.png", mimeType: "image/png" },
+    { bytes: new Uint8Array([2]), filename: "b.png", mimeType: "image/png" },
+  ]);
+  assert.deepEqual(out.map((m) => m.message_id), [1, 2]);
+  const form = ff.calls[0].init?.body as FormData;
+  assert.equal(form.get("chat_id"), "7");
+  assert.deepEqual(JSON.parse(String(form.get("media"))), [
+    { type: "document", media: "attach://f0" },
+    { type: "document", media: "attach://f1" },
+  ]);
+  const f0 = form.get("f0") as File;
+  const f1 = form.get("f1") as File;
+  assert.ok(f0 instanceof Blob);
+  assert.equal(f0.name, "a.png");
+  assert.equal(f1.name, "b.png");
+});

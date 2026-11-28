@@ -15,6 +15,14 @@ import { mergeCommands, dispatchFor, actionForDecision, PICKER_BUTTON } from "./
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { OutFile } from "./files.ts";
+
+/** An image part of a user prompt (text + images sent together to Pi). */
+export interface PiImageInput {
+  type: "image";
+  data: string; // base64
+  mimeType: string;
+}
 
 /**
  * The running pi-tg version (package.json next to this module), for the
@@ -60,7 +68,7 @@ export interface TelegramPi {
   cwd: string;
   isIdle(): boolean;
   abort(): void;
-  sendPrompt(text: string, deliverAs: "now" | "steer"): void;
+  sendPrompt(text: string, deliverAs: "now" | "steer", images?: PiImageInput[]): void;
   newSession(): void; // triggers instance replacement
   switchSession(path: string): void; // triggers instance replacement
   waitForIdle(): Promise<void>;
@@ -136,6 +144,13 @@ export interface Out {
   editRich(chatId: number, messageId: number, blocks: TgBlock[], opts?: { replyMarkup?: unknown }): Promise<boolean>;
   /** Ephemeral draft (blocks-tier; `thinking` blocks are allowed here — never in persistent sends). The same draftId refreshes in place. keepOnStop keeps the draft when Stop is pressed. */
   sendDraft(chatId: number, draftId: number, blocks: TgBlock[], canStop?: boolean, keepOnStop?: boolean): Promise<boolean>;
+  /**
+   * Outbound attachments: sends `files` as Telegram documents (1 file →
+   * sendDocument; 2..10 → sendMediaGroup; >10 → batches of 10 — earlier
+   * batches silent, the last one notifies). Records every sent message_id in
+   * state and persists once; returns the ids in send order.
+   */
+  sendFiles(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]>;
 }
 
 export interface BridgeDeps {

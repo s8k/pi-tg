@@ -1,6 +1,7 @@
 /** Structural fetch — the real global `fetch` satisfies it; tests inject a fake. */
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import type { TgBlock } from "./rich-blocks.ts";
+import type { OutFile } from "./files.ts";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -59,6 +60,27 @@ export interface TgMessage {
    * forwarded rich message) carries blocks and NO `text` field. */
   rich_message?: InputRichMessage;
   reply_to_message?: { message_id: number };
+  /** Photos attached to the message (smallest resolution first, largest last). */
+  photo?: TgPhotoSize[];
+  /** Literal caption — never routed through / command parsing. */
+  caption?: string;
+}
+
+/** One PhotoSize entry — the largest (last) is the highest resolution. */
+export interface TgPhotoSize {
+  file_id: string;
+  file_unique_id: string;
+  width: number;
+  height: number;
+  file_size?: number;
+}
+
+/** Result of getFile: the file's path relative to the file endpoint. */
+export interface TgFile {
+  file_id: string;
+  file_unique_id?: string;
+  file_size?: number;
+  file_path?: string;
 }
 
 export interface TgCallbackQuery {
@@ -397,5 +419,113 @@ export class TelegramClient {
 
   getUpdates(offset: number, timeoutSec = 50, signal?: AbortSignal): Promise<TgUpdate[]> {
     return this.call("getUpdates", { offset, timeout: timeoutSec, allowed_updates: ["message", "callback_query", "edited_message", "stopped_message_generation", "inline_query", "chosen_inline_result"] }, { signal }) as Promise<TgUpdate[]>;
+  }
+
+  /**
+   * Multipart POST (multipart/form-data) shared by the file-upload methods.
+   * `buildForm()` is called FRESH on every attempt — a consumed FormData body
+   * cannot be re-sent, so the 429 retry rebuilds it. The body carries no
+   * manual content-type header (fetch sets the multipart boundary itself).
+   * Shares call()'s response handling: JSON parse, ok:false → TgError,
+   * 429 → sleep retry_after & retry (max 3).
+   */
+  private async callMultipart(method: string, buildForm: () => FormData): Promise<unknown> {
+    const url = `https://api.telegram.org/bot${this.token}/${method}`;
+    const max429 = NO_429_RETRY.has(method) ? 0 : MAX_429_RETRIES;
+    let attempt = 0;
+    for (;;) {
+      let res: Response;
+      try {
+        res = await this.fetchImpl(url, { method: "POST", body: buildForm() });
+      } catch (err) {
+        throw new TgNetworkError(method, err);
+      }
+      let data: {
+        ok: boolean;
+        result?: unknown;
+        error_code?: number;
+        description?: string;
+        parameters?: { retry_after?: number };
+      };
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        throw new TgNetworkError(method, new Error(`non-JSON response (HTTP ${res.status})`));
+      }
+      if (data.ok) return data.result;
+      const code = data.error_code ?? 0;
+      if (code === 429 && attempt < max429) {
+        attempt++;
+        await this.sleep((data.parameters?.retry_after ?? 3) * 1000);
+        continue;
+      }
+      throw new TgError(method, code, data.description ?? "unknown error", data.parameters?.retry_after);
+    }
+  }
+
+  /** Resolve a file_id to its (relative) path via the Bot API file endpoint. */
+  getFile(fileId: string): Promise<TgFile> {
+    return this.call("getFile", { file_id: fileId }) as Promise<TgFile>;
+  }
+
+  /**
+   * Download a file by its (relative) file_path: GET the file endpoint.
+   * Network failure → TgNetworkError; a non-OK response → TgError with the
+   * server's error_code (falling back to the HTTP status).
+   */
+  async downloadFile(filePath: string): Promise<Uint8Array> {
+    const url = `https://api.telegram.org/file/bot${this.token}/${filePath}`;
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, { method: "GET" });
+    } catch (err) {
+      throw new TgNetworkError("downloadFile", err);
+    }
+    if (!res.ok) {
+      let code = res.status;
+      let description = "download failed";
+      try {
+        const data = (await res.json()) as { error_code?: number; description?: string };
+        if (typeof data.error_code === "number") code = data.error_code;
+        if (typeof data.description === "string" && data.description !== "") description = data.description;
+      } catch {
+        // non-JSON error body — keep the HTTP status + default description
+      }
+      throw new TgError("downloadFile", code, description);
+    }
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
+  }
+
+  /** Send one unmodified document (multipart/form-data). */
+  async sendDocument(chatId: number, file: OutFile, opts?: { disableNotification?: boolean }): Promise<TgSentMessage> {
+    const build = (): FormData => {
+      const form = new FormData();
+      form.append("chat_id", String(chatId));
+      form.append("document", new Blob([Uint8Array.from(file.bytes)], { type: file.mimeType ?? "application/octet-stream" }), file.filename);
+      if (opts?.disableNotification) form.append("disable_notification", "true");
+      return form;
+    };
+    const result = await this.callMultipart("sendDocument", build);
+    return result as TgSentMessage;
+  }
+
+  /** Send 2..10 unmodified documents as a media group (multipart/form-data). */
+  async sendMediaGroup(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<TgSentMessage[]> {
+    const build = (): FormData => {
+      const form = new FormData();
+      form.append("chat_id", String(chatId));
+      form.append(
+        "media",
+        JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
+      );
+      files.forEach((file, i) => {
+        form.append(`f${i}`, new Blob([Uint8Array.from(file.bytes)], { type: file.mimeType ?? "application/octet-stream" }), file.filename);
+      });
+      if (opts?.disableNotification) form.append("disable_notification", "true");
+      return form;
+    };
+    const result = await this.callMultipart("sendMediaGroup", build);
+    return result as TgSentMessage[];
   }
 }

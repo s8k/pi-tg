@@ -68,9 +68,9 @@ function makeFakeCtx(over: Partial<CtxLike> = {}): CtxLike {
 }
 
 test("makeTelegramPi: sendPrompt now/steer mapping", () => {
-  const sent: { text: string; opts?: unknown }[] = [];
+  const sent: { text: unknown; opts?: unknown }[] = [];
   const pi: PiLike = {
-    sendUserMessage: (text, opts) => { sent.push({ text, opts }); },
+    sendUserMessage: (content, opts) => { sent.push({ text: content, opts }); },
     setSessionName: () => {},
     getSessionName: () => undefined,
     setModel: async () => true,
@@ -786,4 +786,82 @@ test("makeTelegramPi: compact passes customInstructions to ctx.compact only when
   assert.equal((opts as { customInstructions?: string }).customInstructions, undefined);
   t.compact(() => {}, "keep the tests");
   assert.equal((opts as { customInstructions?: string }).customInstructions, "keep the tests");
+});
+
+test("makeOut: sendFiles — 1 file → sendDocument; 3 files → sendMediaGroup; 11 files → mediaGroup(10, silent) + document(1, notify)", async () => {
+  const calls: { method: string; chatId: number; n: number; opts?: { disableNotification?: boolean } }[] = [];
+  const sentIds: Record<string, number[]> = { document: [501], mediaGroup: [601, 602, 603] };
+  const client: ClientLike = {
+    sendMessage: async () => ({ message_id: 0 }),
+    editMessageText: async () => true,
+    deleteMessage: async () => {},
+    sendRichMessage: async () => ({ message_id: 0 }),
+    editRichMessage: async () => true,
+    sendRichMessageDraft: async () => true,
+    sendDocument: async (chatId, _file, opts) => {
+      calls.push({ method: "document", chatId, n: 1, opts });
+      return { message_id: sentIds.document[0]! };
+    },
+    sendMediaGroup: async (chatId, files, opts) => {
+      calls.push({ method: "mediaGroup", chatId, n: files.length, opts });
+      return files.map((_, i) => ({ message_id: sentIds.mediaGroup[i]! }));
+    },
+  };
+  const state = new TelegramState();
+  let persists = 0;
+  const out = makeOut(client, state, async () => { persists++; });
+
+  // 1 file → sendDocument, [id] recorded, one persist
+  const ids1 = await out.sendFiles(7, [{ bytes: new Uint8Array([1]), filename: "a.png" }]);
+  assert.deepEqual(ids1, [501]);
+  assert.deepEqual(calls[0], { method: "document", chatId: 7, n: 1, opts: { disableNotification: false } });
+
+  persists = 0;
+  // 3 files → one sendMediaGroup, all ids recorded
+  const ids3 = await out.sendFiles(7, [
+    { bytes: new Uint8Array([1]), filename: "a.png" },
+    { bytes: new Uint8Array([2]), filename: "b.png" },
+    { bytes: new Uint8Array([3]), filename: "c.png" },
+  ]);
+  assert.deepEqual(ids3, [601, 602, 603]);
+  assert.equal(calls[1].method, "mediaGroup");
+  assert.equal(calls[1].n, 3);
+  assert.equal(persists, 1);
+
+  // 11 files → mediaGroup(10, silent) + document(1, notify)
+  persists = 0;
+  sentIds.document = [701];
+  sentIds.mediaGroup = Array.from({ length: 10 }, (_, i) => 801 + i);
+  const files11 = Array.from({ length: 11 }, (_, i) => ({ bytes: new Uint8Array([i]), filename: `f${i}.png` }));
+  const ids11 = await out.sendFiles(7, files11);
+  assert.deepEqual(ids11, [...sentIds.mediaGroup, 701]);
+  assert.equal(calls[2].method, "mediaGroup");
+  assert.equal(calls[2].n, 10);
+  assert.deepEqual(calls[2].opts, { disableNotification: true });
+  assert.equal(calls[3].method, "document");
+  assert.equal(calls[3].n, 1);
+  assert.deepEqual(calls[3].opts, { disableNotification: false });
+  assert.deepEqual(state.sentIds(), [501, 601, 602, 603, ...sentIds.mediaGroup, 701]);
+  assert.equal(persists, 1, "persist called once per sendFiles call");
+});
+
+test("makeTelegramPi: sendPrompt with images → content array + expandPromptTemplates: false", () => {
+  const sent: { content: unknown; opts?: unknown }[] = [];
+  const pi: PiLike = {
+    sendUserMessage: (content, opts) => { sent.push({ content, opts }); },
+    setSessionName: () => {},
+    getSessionName: () => undefined,
+    setModel: async () => true,
+    setThinkingLevel: () => {},
+    getCommands: () => [],
+  };
+  const t = makeTelegramPi({ pi, getCmdCtx: () => makeFakeCtx(), getSessionCtx: () => undefined, listSessions: async () => [] });
+  t.sendPrompt("hi", "now", [{ type: "image", data: "abc", mimeType: "image/jpeg" }]);
+  assert.deepEqual(sent[0].content, [
+    { type: "text", text: "hi" },
+    { type: "image", data: "abc", mimeType: "image/jpeg" },
+  ]);
+  assert.deepEqual(sent[0].opts, { expandPromptTemplates: false });
+  t.sendPrompt("hi", "steer", [{ type: "image", data: "abc", mimeType: "image/jpeg" }]);
+  assert.deepEqual(sent[1].opts, { deliverAs: "steer", expandPromptTemplates: false });
 });

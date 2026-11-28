@@ -1,8 +1,9 @@
-import type { Out, TelegramPi, PiContextUsage, PiSessionInfo } from "./session-bridge.ts";
+import type { Out, TelegramPi, PiContextUsage, PiSessionInfo, PiImageInput } from "./session-bridge.ts";
 import { compactTokenDetail } from "./mirror.ts";
 import type { PiModel, PiThinkingLevel } from "./thinking.ts";
 import type { TelegramState } from "./state.ts";
 import type { TgBlock } from "./rich-blocks.ts";
+import type { OutFile } from "./files.ts";
 
 // ── Local structural mirrors of pi 0.84.4 (keeps wiring.ts pi-free & testable) ──
 
@@ -14,7 +15,7 @@ export interface PiSlashCommandInfo {
 }
 
 export interface PiLike {
-  sendUserMessage(text: string, opts?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean }): void;
+  sendUserMessage(content: string | ({ type: "text"; text: string } | PiImageInput)[], opts?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean }): void;
   setSessionName(name: string): void;
   getSessionName(): string | undefined;
   setModel(model: PiModel): Promise<boolean>;
@@ -57,6 +58,10 @@ export interface ClientLike {
   sendRichMessage(chatId: number, rich: { blocks: TgBlock[] }, opts?: { replyToId?: number; disableNotification?: boolean; replyMarkup?: unknown }): Promise<{ message_id: number }>;
   editRichMessage(chatId: number, messageId: number, rich: { blocks: TgBlock[] }, opts?: { replyMarkup?: unknown }): Promise<boolean>;
   sendRichMessageDraft(chatId: number, draftId: number, rich: { blocks: TgBlock[] }, canStop?: boolean, keepOnStop?: boolean): Promise<boolean>;
+  /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
+  sendDocument?(chatId: number, file: OutFile, opts?: { disableNotification?: boolean }): Promise<{ message_id: number }>;
+  /** Optional — present on the TelegramClient. Telegram requires 2..10 items per call. */
+  sendMediaGroup?(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<{ message_id: number }[]>;
 }
 
 // ── Out adapter: client + state tracking + persist ──
@@ -84,6 +89,29 @@ export function makeOut(client: ClientLike, state: TelegramState, persist: () =>
       return client.editMessageText(chatId, messageId, text, { parseMode, replyMarkup: opts?.replyMarkup });
     },
     delete: (chatId, messageId) => client.deleteMessage(chatId, messageId),
+    /**
+     * Outbound files: 1 → sendDocument; 2..10 → sendMediaGroup; >10 → batches
+     * of 10 (earlier batches silent, the last one notifies). All message_ids
+     * are recorded and persisted exactly once (per call).
+     */
+    async sendFiles(chatId, files, opts) {
+      if (!client.sendDocument || !client.sendMediaGroup) throw new Error("client does not support file uploads");
+      const ids: number[] = [];
+      const batches: OutFile[][] = [];
+      for (let i = 0; i < files.length; i += 10) batches.push(files.slice(i, i + 10));
+      for (let i = 0; i < batches.length; i++) {
+        const batch = batches[i]!;
+        const isLast = i === batches.length - 1;
+        const disableNotification = isLast ? opts?.disableNotification ?? false : true;
+        const sent = batch.length === 1
+          ? [await client.sendDocument(chatId, batch[0]!, { disableNotification })]
+          : await client.sendMediaGroup(chatId, batch, { disableNotification });
+        for (const m of sent) ids.push(m.message_id);
+      }
+      for (const id of ids) state.addSent(id);
+      await persist();
+      return ids;
+    },
   };
 }
 
@@ -151,7 +179,18 @@ export function makeTelegramPi(deps: TelegramPiDeps): TelegramPi {
     },
     isIdle: () => ctx()?.isIdle() ?? true,
     abort: () => requireCtx().abort(),
-    sendPrompt(text, deliverAs) {
+    sendPrompt(text, deliverAs, images) {
+      // Images: the caption-as-prompt path must be literal (never expanded as
+      // a command/template) — expandPromptTemplates: false with images.
+      if (images && images.length > 0) {
+        deps.pi.sendUserMessage(
+          [{ type: "text", text }, ...images],
+          deliverAs === "steer"
+            ? { deliverAs: "steer", expandPromptTemplates: false }
+            : { expandPromptTemplates: false }
+        );
+        return;
+      }
       deps.pi.sendUserMessage(
         text,
         deliverAs === "steer"

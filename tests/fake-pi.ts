@@ -1,6 +1,7 @@
-import type { TelegramPi, PiModelInfo, PiSessionInfo, PiContextUsage } from "../src/session-bridge.ts";
+import type { TelegramPi, PiModelInfo, PiSessionInfo, PiContextUsage, PiImageInput } from "../src/session-bridge.ts";
 import type { PiModel, PiThinkingLevel } from "../src/thinking.ts";
 import { blocksToPlainText, type TgBlock } from "../src/rich-blocks.ts";
+import type { OutFile } from "../src/files.ts";
 
 export interface FakePiOptions {
   cwd?: string;
@@ -22,7 +23,7 @@ export interface FakePiOptions {
 
 export class FakePi {
   readonly opts: FakePiOptions;
-  readonly sentPrompts: { text: string; deliverAs: "now" | "steer" }[] = [];
+  readonly sentPrompts: { text: string; deliverAs: "now" | "steer"; images?: PiImageInput[] }[] = [];
   abortCalls = 0;
   newSessionCalls = 0;
   switchSessions: string[] = [];
@@ -55,7 +56,7 @@ export class FakePi {
         self.abortCalls++;
         self.opts.busy = false;
       },
-      sendPrompt: (text, deliverAs) => self.sentPrompts.push({ text, deliverAs }),
+      sendPrompt: (text, deliverAs, images) => self.sentPrompts.push(images ? { text, deliverAs, images } : { text, deliverAs }),
       newSession: () => self.newSessionCalls++,
       switchSession: (path) => self.switchSessions.push(path),
       waitForIdle: async () => {
@@ -100,11 +101,12 @@ export class FakePi {
 }
 
 export interface FakeOutCall {
-  kind: "send" | "edit" | "delete" | "sendRich" | "sendDraft" | "editRich";
+  kind: "send" | "edit" | "delete" | "sendRich" | "sendDraft" | "editRich" | "sendFiles";
   chatId: number;
   messageId?: number;
   text?: string;
   blocks?: TgBlock[];
+  files?: OutFile[];
   opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean };
   draftId?: number;
   canStop?: boolean;
@@ -120,6 +122,10 @@ export class FakeOut {
   sendRichAttempts = 0;
   /** Per-attempt failures (wins over sendRichFailsWith). */
   sendRichFailScript?: (attempt: number) => Error | undefined;
+  /** Per-attempt failures for sendFiles (wins over sendFilesFailsWith). */
+  sendFilesFailScript?: (attempt: number) => Error | undefined;
+  sendFilesAttempts = 0;
+  sendFilesFailsWith: Error | undefined;
 
   send = async (chatId: number, text: string, opts?: FakeOutCall["opts"]): Promise<number | undefined> => {
     if (this.sendFailsWith) throw this.sendFailsWith;
@@ -150,5 +156,13 @@ export class FakeOut {
   sendDraft = async (chatId: number, draftId: number, blocks: TgBlock[], canStop?: boolean, keepOnStop?: boolean): Promise<boolean> => {
     this.calls.push({ kind: "sendDraft", chatId, blocks, text: blocksToPlainText(blocks), draftId, canStop, keepOnStop });
     return true;
+  };
+  sendFiles = async (chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]> => {
+    const attempt = this.sendFilesAttempts++;
+    const err = this.sendFilesFailScript ? this.sendFilesFailScript(attempt) : this.sendFilesFailsWith;
+    if (err) throw err;
+    const ids = files.map(() => this.nextMessageId++);
+    this.calls.push({ kind: "sendFiles", chatId, files, opts });
+    return ids;
   };
 }
