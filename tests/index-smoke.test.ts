@@ -1370,7 +1370,22 @@ const PAIRED_CFG = { botToken: "TEST-TOKEN", ownerId: 123456, level: "full" };
 /** A fake wire with a scripted long poll: batch 1 teaches the owner chat,
  *  later batches hang until the test resolves them. Every message-sending
  *  call gets a fresh message_id that is echoed back into `calls`. */
-function scriptedWire(calls: { method: string; body: unknown; markdown: string; id?: number }[]): {
+async function drainBody(body: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) chunks.push(value instanceof Uint8Array ? value : new Uint8Array(value));
+  }
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out;
+}
+
+function scriptedWire(calls: { method: string; body: unknown; markdown: string; id?: number; bodyBytes?: Uint8Array }[]): {
   resolveLongPoll: (updates: unknown[]) => void;
   getUpdatesCount: () => number;
 } {
@@ -1381,12 +1396,16 @@ function scriptedWire(calls: { method: string; body: unknown; markdown: string; 
     const u = String(url);
     const method = u.split("/").pop() ?? "";
     let body: Record<string, unknown> | FormData;
-    if (init?.body instanceof FormData) body = init.body;
+    let bodyBytes: Uint8Array | undefined;
+    if (init?.body instanceof ReadableStream) {
+      bodyBytes = await drainBody(init.body as ReadableStream<Uint8Array>);
+      body = {};
+    } else if (init?.body instanceof FormData) body = init.body;
     else {
       try { body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>; } catch { body = {}; }
     }
     const blocks = !(body instanceof FormData) ? (body as { rich_message?: { blocks?: unknown[] } }).rich_message?.blocks : undefined;
-    const call = { method, body, markdown: blocks ? blocksToPlainText(blocks as TgBlock[]) : "" } as { method: string; body: unknown; markdown: string; id?: number };
+    const call = { method, body, markdown: blocks ? blocksToPlainText(blocks as TgBlock[]) : "", bodyBytes } as { method: string; body: unknown; markdown: string; id?: number; bodyBytes?: Uint8Array };
     calls.push(call);
     if (method === "getMe")
       return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: "Tg", username: "tgb" } }), { status: 200 });
@@ -1433,7 +1452,7 @@ test("smoke: pi_tg_send_file visibility tracks paired && level !== mute", async 
     handlers.get("session_shutdown")!();
     globalThis.fetch = realFetch;
   });
-  const calls: { method: string; body: unknown; markdown: string; id?: number }[] = [];
+  const calls: { method: string; body: unknown; markdown: string; id?: number; bodyBytes?: Uint8Array }[] = [];
   const wire = scriptedWire(calls);
   const ownerMsg = (updateId: number, text: string) => ({
     update_id: updateId,
@@ -1472,7 +1491,7 @@ test("smoke: inbound compressed photo downloads, writes temp file, and dispatche
     globalThis.fetch = realFetch;
   });
   const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
-  const calls: { method: string; body: unknown; markdown: string }[] = [];
+  const calls: { method: string; body: unknown; markdown: string; id?: number; bodyBytes?: Uint8Array }[] = [];
   let batch = 0;
   let resolveLongPoll: ((updates: unknown[]) => void) | undefined;
   globalThis.fetch = (async (url: string, init?: RequestInit): Promise<Response> => {
@@ -1551,7 +1570,7 @@ test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped 
   const validPath = join(fileDir, "shot.png");
   writeFileSync(validPath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   const missingPath = join(fileDir, "missing.png");
-  const calls: { method: string; body: unknown; markdown: string; id?: number }[] = [];
+  const calls: { method: string; body: unknown; markdown: string; id?: number; bodyBytes?: Uint8Array }[] = [];
   const wire = scriptedWire(calls);
   handlers.get("session_start")!({}, fakeCtx);
   await waitFor(() => wire.getUpdatesCount() >= 2, "owner chat learned");
@@ -1578,9 +1597,10 @@ test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped 
   assert.ok(m2, "m2 is the answer");
   const m3 = calls.find((c) => c.method === "sendDocument")!;
   assert.ok(m3, "m3 sent");
-  const doc = (m3.body as FormData).get("document") as File | null;
-  assert.ok(doc, "the m3 FormData carries a document part");
-  assert.equal(doc!.name, "shot.png", "the attachment is the valid file");
+  const streamed = Buffer.from(m3.bodyBytes ?? new Uint8Array()).toString("latin1");
+  assert.ok(streamed.includes('name="document"'), "the m3 body carries a document part");
+  assert.ok(streamed.includes('filename="shot.png"'), "the m3 body carries the attachment");
+  assert.ok(m3.bodyBytes!.length > 0, "the streamed body is non-empty");
   // the message id is persisted in the config file
   await waitFor(() => {
     const persisted = JSON.parse(readFileSync(cfgPath, "utf-8")) as { sentMessageIds?: number[] };

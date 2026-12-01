@@ -101,12 +101,13 @@ export class FakePi {
 }
 
 export interface FakeOutCall {
-  kind: "send" | "edit" | "delete" | "sendRich" | "sendDraft" | "editRich" | "sendFiles";
+  kind: "send" | "edit" | "delete" | "sendRich" | "sendDraft" | "editRich" | "sendFileBatch" | "sendChatAction";
   chatId: number;
   messageId?: number;
   text?: string;
   blocks?: TgBlock[];
   files?: OutFile[];
+  action?: "upload_document";
   opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean };
   draftId?: number;
   canStop?: boolean;
@@ -122,10 +123,12 @@ export class FakeOut {
   sendRichAttempts = 0;
   /** Per-attempt failures (wins over sendRichFailsWith). */
   sendRichFailScript?: (attempt: number) => Error | undefined;
-  /** Per-attempt failures for sendFiles (wins over sendFilesFailsWith). */
-  sendFilesFailScript?: (attempt: number) => Error | undefined;
-  sendFilesAttempts = 0;
-  sendFilesFailsWith: Error | undefined;
+  /** Per-attempt failures for sendFileBatch (wins over sendFileBatchFailsWith). */
+  sendFileBatchFailScript?: (attempt: number, batch: OutFile[]) => Error | undefined;
+  sendFileBatchAttempts = 0;
+  sendFileBatchFailsWith: Error | undefined;
+  /** Fail sendChatAction (the m3 heartbeat) — the mirror must swallow. */
+  sendChatActionFailsWith: Error | undefined;
 
   send = async (chatId: number, text: string, opts?: FakeOutCall["opts"]): Promise<number | undefined> => {
     if (this.sendFailsWith) throw this.sendFailsWith;
@@ -157,12 +160,17 @@ export class FakeOut {
     this.calls.push({ kind: "sendDraft", chatId, blocks, text: blocksToPlainText(blocks), draftId, canStop, keepOnStop });
     return true;
   };
-  sendFiles = async (chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]> => {
-    const attempt = this.sendFilesAttempts++;
-    const err = this.sendFilesFailScript ? this.sendFilesFailScript(attempt) : this.sendFilesFailsWith;
+  sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]> => {
+    const attempt = this.sendFileBatchAttempts++;
+    const err = this.sendFileBatchFailScript ? this.sendFileBatchFailScript(attempt, batch) : this.sendFileBatchFailsWith;
     if (err) throw err;
-    const ids = files.map(() => this.nextMessageId++);
-    this.calls.push({ kind: "sendFiles", chatId, files, opts });
+    const ids = batch.map(() => this.nextMessageId++);
+    this.calls.push({ kind: "sendFileBatch", chatId, files: batch, opts });
     return ids;
+  };
+  sendChatAction = async (chatId: number, action: "upload_document"): Promise<boolean> => {
+    if (this.sendChatActionFailsWith) throw this.sendChatActionFailsWith;
+    this.calls.push({ kind: "sendChatAction", chatId, action });
+    return true;
   };
 }

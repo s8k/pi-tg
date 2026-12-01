@@ -6,17 +6,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Mirror, type MirrorMessage } from "../src/mirror.ts";
-import { TgError } from "../src/telegram-client.ts";
+import { TgError, FileAccessError } from "../src/telegram-client.ts";
 import type { OutFile } from "../src/files.ts";
 import { makeMirrorDeps, tick } from "./mirror-helpers.ts";
 import type { FakeOutCall } from "./fake-pi.ts";
+import type { TgBlock } from "../src/rich-blocks.ts";
 
 type H = ReturnType<typeof makeMirrorDeps>;
 
-const file = (name: string, size = 16): OutFile => ({
-  bytes: new Uint8Array(size).fill(0x61),
-  filename: name,
-});
+// Real temp files (the send path re-stats and streams — fake paths no longer work).
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const tmpDir = mkdtempSync(join(tmpdir(), "pi-tg-mfiles-"));
+const file = (name: string, size = 16): OutFile => {
+  const p = join(tmpDir, name);
+  writeFileSync(p, Buffer.alloc(size, 0x61));
+  return { path: p, filename: name, size };
+};
+
+/** Delete a staged file from disk (e.g. after a tool-time stage). */
+const deleteFile = (f: OutFile): void => {
+  try { rmSync(f.path); } catch { /* already gone */ }
+};
 
 const textMsg = (text: string, extra: Partial<MirrorMessage> = {}): MirrorMessage => ({
   role: "assistant",
@@ -52,7 +65,7 @@ async function driveConfirm(m: Mirror, answer: string, stopReason?: string): Pro
 }
 
 const richCalls = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "sendRich");
-const filesCalls = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "sendFiles");
+const filesCalls = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "sendFileBatch");
 
 test("clean end (full) with 2 staged files + answer text → m1 → m2 → m3", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
@@ -278,11 +291,11 @@ test("moveDraftToBottom mid-run: staged files survive and send at the final fina
   assert.equal(files.length, 1, "the file survived the move and delivered at finalize");
 });
 
-test("400 on sendFiles: m1 + m2 remain delivered, m3 is not retried, and a plain ⚠️ is sent", async () => {
+test("400 on sendFileBatch: m1 + m2 remain delivered, m3 is not retried, and plain ⚠️ lines are sent", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
   const m = new Mirror(h.deps);
   const err = new TgError("sendDocument", 400, "bad request");
-  h.out.sendFilesFailScript = () => err;
+  h.out.sendFileBatchFailScript = () => err;
   m.onAgentStart();
   await tick();
   await driveTool(m);
@@ -291,9 +304,330 @@ test("400 on sendFiles: m1 + m2 remain delivered, m3 is not retried, and a plain
 
   const rich = richCalls(h);
   assert.equal(rich.length, 2, "m1 + m2 remain delivered");
-  assert.equal(h.out.sendFilesAttempts, 1, "sendFiles does not retry on 400");
+  assert.equal(h.out.sendFileBatchAttempts, 1, "sendFileBatch does not retry on 400");
   const warns = h.out.calls.filter((c) => c.kind === "send");
   assert.equal(warns.length, 1, "exactly one plain warning send");
-  assert.match(warns[0]!.text!, /⚠️ File attachment rejected by Telegram: bad request/);
+  assert.match(warns[0]!.text!, /⚠️ shot.png: rejected by Telegram: bad request/);
   assert.equal(warns[0]?.opts?.parseMode, null, "the warning is sent with no HTML parse mode");
+});
+
+// ── Task 3: snapshot delivery, per-batch exclusion, heartbeat, 1-ping ──
+
+const batchesCall = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "sendFileBatch");
+const warnSends = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "send");
+const beatCalls = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "sendChatAction");
+const draftCalls = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "sendDraft");
+const pings = (h: H): number => h.out.calls.filter(
+  (c) => (c.kind === "send" || c.kind === "sendRich" || c.kind === "sendFileBatch") && c.opts?.disableNotification !== true,
+).length;
+
+/** Drive a full run to finalize; flush microtasks so the chain settles. */
+async function driveToEnd(m: Mirror, answer = "ok"): Promise<void> {
+  await driveConfirm(m, answer);
+  await tick();
+}
+
+test("m3 batching: 11 files → 10 silent + 1 notifying batch; exactly 1 ping total", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  for (let i = 0; i < 11; i++) m.stageFile(file(`f${i}.png`), `/proj/f${i}.png`);
+  await driveToEnd(m, "ok");
+
+  const b = batchesCall(h);
+  assert.equal(b.length, 2, `expected 2 batches, got ${b.length}`);
+  assert.equal(b[0]!.files!.length, 10, "batch 1 = the first 10 files");
+  assert.equal(b[0]!.opts?.disableNotification, true, "batch 1 is silent");
+  assert.equal(b[1]!.files!.length, 1, "batch 2 = the overflow file");
+  assert.equal(b[1]!.opts?.disableNotification, false, "batch 2 notifies");
+  assert.equal(pings(h), 1, "exactly one ping — m3's last batch");
+});
+
+test("m3 batching: a single >30 MB file is sent alone", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("big.bin", 31 * 1024 * 1024), "/proj/big.bin");
+  await driveToEnd(m, "ok");
+
+  const b = batchesCall(h);
+  assert.equal(b.length, 1);
+  assert.equal(b[0]!.files!.length, 1);
+  assert.equal(b[0]!.opts?.disableNotification, false);
+});
+
+test("m3 exclusion: a staged file deleted before finalize is excluded with a ⚠️ line", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  const gone = file("gone.png");
+  m.stageFile(gone, "/proj/gone.png");
+  m.stageFile(file("kept.png"), "/proj/kept.png");
+  deleteFile(gone);
+  await driveToEnd(m, "ok");
+
+  const b = batchesCall(h);
+  assert.equal(b.length, 1);
+  assert.deepEqual(b[0]!.files!.map((f) => f.filename), ["kept.png"], "only the healthy file sends");
+  const w = warnSends(h);
+  assert.equal(w.length, 1);
+  assert.match(w[0]!.text!, /⚠️ gone\.png: file not found/);
+  assert.equal(w[0]!.opts?.disableNotification, true, "notified already → warning is silent");
+  assert.equal(pings(h), 1, "one ping — the last batch");
+});
+
+test("m3 exclusion: an empty file is excluded with a ⚠️ line", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("empty.png", 0), "/proj/empty.png");
+  m.stageFile(file("ok.png"), "/proj/ok.png");
+  await driveToEnd(m, "ok");
+
+  const w = warnSends(h);
+  assert.equal(w.length, 1);
+  assert.match(w[0]!.text!, /⚠️ empty\.png: empty file/);
+  const b = batchesCall(h);
+  assert.deepEqual(b[0]!.files!.map((f) => f.filename), ["ok.png"]);
+});
+
+test("m3 exclusion: a mid-stream FileAccessError drops the failed file; siblings still send", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  const bad = file("bad.png");
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("good.png"), "/proj/good.png");
+  m.stageFile(bad, "/proj/bad.png");
+  h.out.sendFileBatchFailScript = (attempt, batch) =>
+    attempt === 0 && batch.some((f) => f.filename === "bad.png")
+      ? new FileAccessError(bad.path, "bad.png", "file changed during upload")
+      : undefined;
+  await driveToEnd(m, "ok");
+
+  const b = batchesCall(h);
+  assert.equal(b.length, 1, "the survivors send as one retry");
+  assert.deepEqual(b[0]!.files!.map((f) => f.filename), ["good.png"]);
+  assert.equal(h.out.sendFileBatchAttempts, 2);
+  const w = warnSends(h);
+  assert.equal(w.length, 1);
+  assert.match(w[0]!.text!, /⚠️ bad\.png: file changed during upload/);
+});
+
+test("m3 failure: 3 attempts exhausted → per-file ⚠️ line, no batch notification", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  h.out.sendFileBatchFailScript = () => new TgError("sendDocument", 500, "Internal Server Error");
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("shot.png"), "/proj/shot.png");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  h.advance(5000); // fire the 1 s backoff sleep → attempt 2 starts
+  await tick();
+  h.advance(5000); // fire the 2 s backoff sleep → attempt 3 starts → exhausted
+  await tick();
+  await endP;
+  await tick();
+
+  const b = batchesCall(h);
+  assert.equal(b.length, 0, "nothing ever sends");
+  assert.equal(h.out.sendFileBatchAttempts, 3, "three attempts, then give up");
+  const w = warnSends(h);
+  assert.equal(w.length, 1);
+  assert.match(w[0]!.text!, /⚠️ shot\.png: failed to send/);
+});
+
+test("m3 1-ping matrix (b): last batch fails → the excluded ⚠️ notifies (1 ping total)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  h.out.sendFileBatchFailScript = (attempt, batch) =>
+    batch.length === 1 && batch[0]!.filename === "f10.png"
+      ? new TgError("sendDocument", 400, "bad request")
+      : undefined;
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  for (let i = 0; i < 11; i++) m.stageFile(file(`f${i}.png`), `/proj/f${i}.png`);
+  await driveToEnd(m, "ok");
+
+  const b = batchesCall(h);
+  assert.equal(b.length, 1, "batch 1 (10 files) sends fine; batch 2 (1 file) is excluded");
+  assert.equal(b[0]!.files!.length, 10);
+  const w = warnSends(h);
+  assert.equal(w.length, 1);
+  assert.match(w[0]!.text!, /⚠️ f10\.png/);
+  assert.notEqual(w[0]!.opts?.disableNotification, true, "nothing notified yet → the warning notifies");
+  assert.equal(pings(h), 1, "exactly one ping — the excluded ⚠️");
+});
+
+test("m3 1-ping matrix (c): 3 files, all fail → first two warnings silent, last notifies (1 ping total)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  h.out.sendFileBatchFailScript = () => new TgError("sendMediaGroup", 400, "bad request");
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("a.png"), "/proj/a.png");
+  m.stageFile(file("b.png"), "/proj/b.png");
+  m.stageFile(file("c.png"), "/proj/c.png");
+  await driveToEnd(m, "ok");
+
+  assert.equal(batchesCall(h).length, 0);
+  const w = warnSends(h);
+  assert.equal(w.length, 3);
+  assert.match(w[0]!.text!, /⚠️ a\.png/);
+  assert.match(w[1]!.text!, /⚠️ b\.png/);
+  assert.match(w[2]!.text!, /⚠️ c\.png/);
+  assert.equal(w[0]!.opts?.disableNotification, true, "first warning is silent");
+  assert.equal(w[1]!.opts?.disableNotification, true, "second warning is silent");
+  assert.notEqual(w[2]!.opts?.disableNotification, true, "last warning notifies");
+  assert.equal(pings(h), 1);
+});
+
+test("m3 heartbeat: upload_document fires at t=0, repeats every 4s while m3 is in flight, stops in finally", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  let released = false;
+  const gates: (() => void)[] = [];
+  const realBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }) => {
+    if (!released) await new Promise<void>((r) => gates.push(r));
+    return realBatch(chatId, batch, opts);
+  };
+  const release = (): void => {
+    released = true;
+    gates.splice(0).forEach((g) => g());
+  };
+
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("shot.png"), "/proj/shot.png");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+
+  assert.equal(beatCalls(h).length, 1, "the t=0 beat fires immediately");
+  assert.equal(beatCalls(h)[0]!.chatId, 7);
+  assert.equal(beatCalls(h)[0]!.action, "upload_document");
+
+  h.advance(4000);
+  await tick();
+  assert.equal(beatCalls(h).length, 2, "the heartbeat repeats every 4000ms while m3 is in flight");
+  h.advance(4000);
+  await tick();
+  assert.equal(beatCalls(h).length, 3);
+
+  release();
+  await endP;
+  await tick();
+  const total = beatCalls(h).length;
+  h.advance(8000);
+  await tick();
+  assert.equal(beatCalls(h).length, total, "the heartbeat stops in finally");
+});
+
+test("m3 heartbeat: sendChatAction errors are swallowed (the send still proceeds)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  h.out.sendChatActionFailsWith = new Error("boom");
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("shot.png"), "/proj/shot.png");
+  await driveToEnd(m, "ok"); // must not throw
+  assert.ok(batchesCall(h).length > 0, "the file still sends");
+});
+
+test("isFinalizing + whenFinalized: true across the sends, false before whenFinalized() resolves, bound to the old run across onAgentStart", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  const observed: boolean[] = [];
+  let released = false;
+  const gates: (() => void)[] = [];
+  const realBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }) => {
+    observed.push(m.isFinalizing());
+    if (!released) await new Promise<void>((r) => gates.push(r));
+    return realBatch(chatId, batch, opts);
+  };
+  const release = (): void => {
+    released = true;
+    gates.splice(0).forEach((g) => g());
+  };
+
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("shot.png"), "/proj/shot.png");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+
+  assert.equal(observed.length, 1, "m3 is in flight");
+  assert.equal(observed[0], true, "isFinalizing() is true across the sends");
+
+  const p = m.whenFinalized();
+  let done = false;
+  void p.then(() => { done = true; });
+  await tick();
+  assert.equal(done, false, "the chain is still pending while the sends are in flight");
+
+  // a new run starts — whenSettled() is swapped, the finalized chain must NOT
+  m.onAgentStart();
+  await tick();
+  assert.equal(done, false);
+
+  release();
+  await endP;
+  await tick();
+  assert.equal(done, true, "whenFinalized() resolves once that run's finalize completes");
+  assert.equal(m.isFinalizing(), false, "isFinalizing() is false by then");
+});
+
+test("a concurrent TUI-started run's draft is held until finalize() finishes, then spawns", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  let released = false;
+  const gates: (() => void)[] = [];
+  const realBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }) => {
+    if (!released) await new Promise<void>((r) => gates.push(r));
+    return realBatch(chatId, batch, opts);
+  };
+  const release = (): void => {
+    released = true;
+    gates.splice(0).forEach((g) => g());
+  };
+
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("shot.png"), "/proj/shot.png");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+
+  // the finalize chain is in flight (m3 gated) — a new run starts (TUI prompt)
+  const beforeNewRun = draftCalls(h).length;
+  m.onAgentStart();
+  await tick();
+  assert.equal(draftCalls(h).length, beforeNewRun, "no draft spawns while finalizing (the draft is held for the new run)");
+
+  release();
+  await endP;
+  await tick();
+  assert.ok(draftCalls(h).length > beforeNewRun, "the held draft spawns after finalize() finishes");
 });

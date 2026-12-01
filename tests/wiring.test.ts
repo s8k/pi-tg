@@ -788,7 +788,7 @@ test("makeTelegramPi: compact passes customInstructions to ctx.compact only when
   assert.equal((opts as { customInstructions?: string }).customInstructions, "keep the tests");
 });
 
-test("makeOut: sendFiles — 1 file → sendDocument; 3 files → sendMediaGroup; 11 files → mediaGroup(10, silent) + document(1, notify)", async () => {
+test("makeOut: sendFileBatch — 1 file → sendDocument; 3 files → sendMediaGroup; records sentIds + persist() per call", async () => {
   const calls: { method: string; chatId: number; n: number; opts?: { disableNotification?: boolean } }[] = [];
   const sentIds: Record<string, number[]> = { document: [501], mediaGroup: [601, 602, 603] };
   const client: ClientLike = {
@@ -812,37 +812,71 @@ test("makeOut: sendFiles — 1 file → sendDocument; 3 files → sendMediaGroup
   const out = makeOut(client, state, async () => { persists++; });
 
   // 1 file → sendDocument, [id] recorded, one persist
-  const ids1 = await out.sendFiles(7, [{ bytes: new Uint8Array([1]), filename: "a.png" }]);
+  const ids1 = await out.sendFileBatch(7, [{ path: "/proj/a.png", filename: "a.png", size: 1 }]);
   assert.deepEqual(ids1, [501]);
   assert.deepEqual(calls[0], { method: "document", chatId: 7, n: 1, opts: { disableNotification: false } });
 
   persists = 0;
-  // 3 files → one sendMediaGroup, all ids recorded
-  const ids3 = await out.sendFiles(7, [
-    { bytes: new Uint8Array([1]), filename: "a.png" },
-    { bytes: new Uint8Array([2]), filename: "b.png" },
-    { bytes: new Uint8Array([3]), filename: "c.png" },
-  ]);
+  // 3 files → one sendMediaGroup, all ids recorded, one persist
+  const ids3 = await out.sendFileBatch(7, [
+    { path: "/proj/a.png", filename: "a.png", size: 1 },
+    { path: "/proj/b.png", filename: "b.png", size: 1 },
+    { path: "/proj/c.png", filename: "c.png", size: 1 },
+  ], { disableNotification: true });
   assert.deepEqual(ids3, [601, 602, 603]);
   assert.equal(calls[1].method, "mediaGroup");
   assert.equal(calls[1].n, 3);
+  assert.deepEqual(calls[1].opts, { disableNotification: true });
   assert.equal(persists, 1);
 
-  // 11 files → mediaGroup(10, silent) + document(1, notify)
-  persists = 0;
-  sentIds.document = [701];
-  sentIds.mediaGroup = Array.from({ length: 10 }, (_, i) => 801 + i);
-  const files11 = Array.from({ length: 11 }, (_, i) => ({ bytes: new Uint8Array([i]), filename: `f${i}.png` }));
-  const ids11 = await out.sendFiles(7, files11);
-  assert.deepEqual(ids11, [...sentIds.mediaGroup, 701]);
-  assert.equal(calls[2].method, "mediaGroup");
-  assert.equal(calls[2].n, 10);
-  assert.deepEqual(calls[2].opts, { disableNotification: true });
-  assert.equal(calls[3].method, "document");
-  assert.equal(calls[3].n, 1);
-  assert.deepEqual(calls[3].opts, { disableNotification: false });
-  assert.deepEqual(state.sentIds(), [501, 601, 602, 603, ...sentIds.mediaGroup, 701]);
-  assert.equal(persists, 1, "persist called once per sendFiles call");
+  assert.deepEqual(state.sentIds(), [501, 601, 602, 603]);
+});
+
+test("makeOut: sendChatAction passthrough — present on the client → forwarded; absent → no-op fallback", async () => {
+  const forwarded: { chatId: number; action: string }[] = [];
+  const clientWith: ClientLike = {
+    sendMessage: async () => ({ message_id: 0 }),
+    editMessageText: async () => true,
+    deleteMessage: async () => {},
+    sendRichMessage: async () => ({ message_id: 0 }),
+    editRichMessage: async () => true,
+    sendRichMessageDraft: async () => true,
+    sendChatAction: async (chatId, action) => {
+      forwarded.push({ chatId, action });
+      return true;
+    },
+  };
+  const outWith = makeOut(clientWith, new TelegramState(), async () => {});
+  const ok = await outWith.sendChatAction?.(7, "upload_document");
+  assert.equal(ok, true);
+  assert.deepEqual(forwarded, [{ chatId: 7, action: "upload_document" }]);
+
+  const clientWithout: ClientLike = {
+    sendMessage: async () => ({ message_id: 0 }),
+    editMessageText: async () => true,
+    deleteMessage: async () => {},
+    sendRichMessage: async () => ({ message_id: 0 }),
+    editRichMessage: async () => true,
+    sendRichMessageDraft: async () => true,
+  };
+  const outWithout = makeOut(clientWithout, new TelegramState(), async () => {});
+  const ok2 = await outWithout.sendChatAction?.(7, "upload_document");
+  assert.equal(ok2, false, "no sendChatAction on the client → degrades to false (never throws)");
+});
+
+test("makeTelegramPi: waitForIdle — no cmdCtx and sessionCtx.isIdle() → resolves immediately", async () => {
+  const pi: PiLike = {
+    sendUserMessage: () => {},
+    setSessionName: () => {},
+    getSessionName: () => undefined,
+    setModel: async () => true,
+    setThinkingLevel: () => {},
+    getCommands: () => [],
+  };
+  const idleCtx = makeFakeCtx({ isIdle: () => true }) as Partial<CtxLike>;
+  delete idleCtx.waitForIdle;
+  const t = makeTelegramPi({ pi, getCmdCtx: () => undefined, getSessionCtx: () => idleCtx as CtxLike, listSessions: async () => [] });
+  await t.waitForIdle(); // must resolve, not throw
 });
 
 test("makeTelegramPi: sendPrompt with images → content array + expandPromptTemplates: false", () => {

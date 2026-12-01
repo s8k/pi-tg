@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { TelegramClient, TgError, TgNetworkError, pollLoop } from "../src/telegram-client.ts";
+import { TelegramClient, TgError, TgNetworkError, pollLoop, encodeMultipartFilename } from "../src/telegram-client.ts";
 import type { FetchLike, InputRichMessage } from "../src/telegram-client.ts";
 import { BOT_COMMANDS } from "../src/bot-commands.ts";
 import { makeFakeFetch } from "./fake-fetch.ts";
@@ -536,54 +536,179 @@ test("downloadFile: fetch rejection → TgNetworkError(\"downloadFile\")", async
   await assert.rejects(c.downloadFile("photos/file_0.jpg"), (e: unknown) => e instanceof TgNetworkError && e.method === "downloadFile");
 });
 
-test("sendDocument: multipart FormData with chat_id + document (no JSON content-type)", async () => {
+import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FileAccessError } from "../src/telegram-client.ts";
+
+function freshFile(dir: string, name: string, bytes: number | string): { path: string; filename: string; size: number } {
+  const p = join(dir, name);
+  writeFileSync(p, typeof bytes === "string" ? bytes : Buffer.alloc(bytes, 0x61));
+  return { path: p, filename: name, size: statSync(p).size };
+}
+
+test("sendDocument: streams multipart — duplex half, content-type + exact content-length", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const f = freshFile(dir, "shot.png", 500);
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 99, chat: { id: 7, type: "private" }, date: 1 } } }));
   const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
-  const out = await c.sendDocument(7, { bytes: new Uint8Array([1, 2, 3]), filename: "shot.png", mimeType: "image/png" }, { disableNotification: true });
+  const out = await c.sendDocument(7, { path: f.path, filename: f.filename, size: f.size, mimeType: "image/png" }, { disableNotification: true });
   assert.equal(out.message_id, 99);
+  assert.equal(ff.calls.length, 1);
   const init = ff.calls[0].init!;
   assert.equal(init.method, "POST");
-  assert.ok(init.body instanceof FormData, "body is FormData");
-  assert.equal(init.headers?.["content-type" as never], undefined, "no manual JSON content-type header");
-  const form = init.body as FormData;
-  assert.equal(form.get("chat_id"), "7");
-  assert.equal(form.get("disable_notification"), "true");
-  const doc = form.get("document");
-  assert.ok(doc instanceof Blob, "document is a Blob");
-  assert.equal((doc as File).name, "shot.png");
-  assert.equal(doc.type, "image/png");
+  assert.equal((init as { duplex?: string }).duplex, "half");
+  const headers = init.headers as Record<string, string>;
+  assert.match(headers["content-type"], /^multipart\/form-data; boundary=-+\S+$/);
+  const boundary = headers["content-type"].split("boundary=")[1]!;
+  const captured = ff.calls[0].capturedBodyBytes!;
+  assert.ok(captured instanceof Uint8Array, "body was drained into bytes");
+  assert.equal(headers["content-length"], String(captured.byteLength), "content-length matches the body exactly");
+  const text = Buffer.from(captured).toString("latin1");
+  assert.ok(text.includes(`--${boundary}`), "boundary opens the body");
+  assert.ok(text.includes('name="chat_id"'), "carries chat_id field");
+  assert.ok(text.includes('name="disable_notification"'), "carries disable_notification");
+  assert.ok(text.includes('name="document"'), "single file uses the document field");
+  assert.ok(text.includes('filename="shot.png"'), "carries the filename");
+  assert.ok(text.includes("Content-Type: image/png"), "carries the file's mime type");
+  assert.ok(text.endsWith(`--${boundary}--\r\n`), "closes the body");
 });
 
-test("sendDocument: 429 → fresh FormData retried once", async () => {
+test("sendDocument: 429 → fresh streamed body retried once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const f = freshFile(dir, "a.png", 100);
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 5, chat: { id: 7, type: "private" }, date: 1 } } }));
   ff.queue.push({ status: 429, body: { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 1 } } });
   const sleeps: number[] = [];
   const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl, sleep: async (ms) => { sleeps.push(ms); } });
-  const out = await c.sendDocument(7, { bytes: new Uint8Array([9]), filename: "a.png" });
+  const out = await c.sendDocument(7, { path: f.path, filename: f.filename, size: f.size });
   assert.equal(out.message_id, 5);
-  assert.equal(ff.calls.length, 2, "one retry after the 429");
+  assert.equal(ff.calls.length, 2);
   assert.deepEqual(sleeps, [1000]);
-  const bodies = ff.calls.map((x) => x.init?.body as FormData);
-  assert.notEqual(bodies[0], bodies[1], "fresh FormData per attempt");
+  const bodies = ff.calls.map((x) => x.capturedBodyBytes);
+  assert.ok(bodies.every((b) => b instanceof Uint8Array), "both attempts emitted streamed bodies");
+  assert.notDeepEqual(bodies[0], bodies[1], "fresh body per attempt");
 });
 
-test("sendMediaGroup: multipart FormData with JSON media + f0/f1 parts", async () => {
+test("sendMediaGroup: multipart with f0/f1 parts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const a = freshFile(dir, "a.png", 3);
+  const b = freshFile(dir, "b.png", 4);
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: [{ message_id: 1, chat: { id: 7, type: "private" }, date: 1 }, { message_id: 2, chat: { id: 7, type: "private" }, date: 2 }] } }));
   const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
   const out = await c.sendMediaGroup(7, [
-    { bytes: new Uint8Array([1]), filename: "a.png", mimeType: "image/png" },
-    { bytes: new Uint8Array([2]), filename: "b.png", mimeType: "image/png" },
+    { path: a.path, filename: a.filename, size: a.size, mimeType: "image/png" },
+    { path: b.path, filename: b.filename, size: b.size, mimeType: "image/png" },
   ]);
   assert.deepEqual(out.map((m) => m.message_id), [1, 2]);
-  const form = ff.calls[0].init?.body as FormData;
-  assert.equal(form.get("chat_id"), "7");
-  assert.deepEqual(JSON.parse(String(form.get("media"))), [
+  const init = ff.calls[0].init!;
+  assert.equal((init as { duplex?: string }).duplex, "half");
+  const headers = init.headers as Record<string, string>;
+  const captured = ff.calls[0].capturedBodyBytes!;
+  assert.equal(headers["content-length"], String(captured.byteLength));
+  const text = Buffer.from(captured).toString("latin1");
+  assert.ok(text.includes('name="media"'), "carries the media field");
+  const mediaJson = text.match(/name="media"[\s\S]*?\r\n\r\n([^\r\n]+)\r\n/)![1]!;
+  assert.deepEqual(JSON.parse(mediaJson), [
     { type: "document", media: "attach://f0" },
     { type: "document", media: "attach://f1" },
   ]);
-  const f0 = form.get("f0") as File;
-  const f1 = form.get("f1") as File;
-  assert.ok(f0 instanceof Blob);
-  assert.equal(f0.name, "a.png");
-  assert.equal(f1.name, "b.png");
+  assert.ok(text.includes('name="f0"') && text.includes('filename="a.png"'));
+  assert.ok(text.includes('name="f1"') && text.includes('filename="b.png"'));
+});
+
+test("sendDocument: pre-flight failures throw FileAccessError with 0 fetch calls", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const zero = join(dir, "empty.png");
+  writeFileSync(zero, "");
+  const missing = join(dir, "nope.png");
+  mkdirSync(join(dir, "subdir"));
+  for (const [path, filename, reason] of [
+    [missing, "nope.png", "file not found"],
+    [join(dir, "subdir"), "subdir", "not a regular file"],
+    [zero, "empty.png", "empty file"],
+  ] as const) {
+    const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 1, chat: { id: 7, type: "private" }, date: 1 } } }));
+    const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+    await assert.rejects(
+      c.sendDocument(7, { path, filename, size: 1 }),
+      (e: unknown) => {
+        assert.ok(e instanceof FileAccessError, `got ${e}`);
+        assert.equal(e.filePath, path);
+        assert.equal(e.filename, filename);
+        assert.equal(e.reason, reason);
+        return true;
+      },
+    );
+    assert.equal(ff.calls.length, 0, "no fetch call for a pre-flight failure");
+  }
+});
+
+test("sendDocument: file truncated mid-stream → FileAccessError, FD closed, then sendable again", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const p = join(dir, "mid.bin");
+  writeFileSync(p, Buffer.alloc(1024 * 1024, 0x61));
+  const ff = makeFakeFetch(async () => {
+    // truncate the file during the body drain — exactly like a file shrinking mid-upload
+    writeFileSync(p, "");
+    return { status: 200, body: { ok: true, result: { message_id: 1, chat: { id: 7, type: "private" }, date: 1 } } };
+  });
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await assert.rejects(
+    c.sendDocument(7, { path: p, filename: "mid.bin", size: 1024 * 1024 }),
+    (e: unknown) => {
+      assert.ok(e instanceof FileAccessError, `got ${e}`);
+      assert.equal(e.filePath, p);
+      assert.equal(e.filename, "mid.bin");
+      assert.match(e.reason, /changed during upload/);
+      return true;
+    },
+  );
+  // the FD must be closed: deleting the file works even on Windows
+  unlinkSync(p);
+});
+
+test("encodeMultipartFilename: quotes + UTF-8 → ASCII-only filename=, unsupported chars → _", () => {
+  const encoded = encodeMultipartFilename('café "1".png');
+  assert.ok(/^[\x20-\x7e]*$/.test(encoded), "encoded header must be 100% ASCII");
+  assert.equal(encoded, 'filename="caf_ _1_.png"', "unsupported chars (é, quotes) become _");
+});
+
+test("sendDocument: UTF-8 + space filename → ASCII-only headers + exact content-length", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const fname = "café 1.png";
+  const p = join(dir, fname);
+  writeFileSync(p, Buffer.alloc(64, 0x62));
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 1, chat: { id: 7, type: "private" }, date: 1 } } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await c.sendDocument(7, { path: p, filename: fname, size: 64, mimeType: "image/png" });
+  const init = ff.calls[0].init!;
+  const headers = init.headers as Record<string, string>;
+  for (const [k, v] of Object.entries(headers)) {
+    assert.ok(/^[\x20-\x7e]*$/.test(k), `header name ${k} must be ASCII`);
+    assert.ok(/^[\x20-\x7e]*$/.test(v), `header value ${v} must be ASCII`);
+  }
+  const captured = ff.calls[0].capturedBodyBytes!;
+  assert.equal(headers["content-length"], String(captured.byteLength));
+  const text = Buffer.from(captured).toString("latin1");
+  const headerLines = text.split("\r\n\r\n").slice(0, 2).join("\r\n\r\n");
+  for (const line of headerLines.split("\r\n")) {
+    assert.ok(/^[\x20-\x7e]*$/.test(line), `header line must be ASCII: ${line}`);
+  }
+  assert.ok(text.includes('filename="caf_ 1.png"'), "non-ASCII filename is underscore-replaced for the wire");
+});
+
+test("sendChatAction: POSTs { chat_id, action } — and does NOT retry on 429", async () => {
+  const ff = makeFakeFetch(() => ({ status: 429, body: { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 9 } } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl, sleep: async () => {} });
+  await assert.rejects(c.sendChatAction(7, "upload_document"), (e: unknown) => e instanceof TgError && e.code === 429);
+  assert.equal(ff.calls.length, 1, "no 429 retry for sendChatAction");
+  const body = JSON.parse(String(ff.calls[0].init?.body));
+  assert.deepEqual(body, { chat_id: 7, action: "upload_document" });
+});
+
+test("sendChatAction: 200 → resolves without throwing", async () => {
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: true } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  assert.equal(await c.sendChatAction(7, "upload_document"), true);
 });

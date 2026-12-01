@@ -616,7 +616,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
   if (typeof pi.registerTool === "function")
     pi.registerTool({
       name: "pi_tg_send_file",
-      label: "Send File to Telegram",
+      label: "Pi-Tg: Send File to Telegram",
       description: "Attach one or more local files (screenshots, images, archives, reports) to send to the user in Telegram.",
       promptSnippet: "Send local files or screenshots to the user in Telegram",
       promptGuidelines: ["When the user asks to receive or view generated files, images, or screenshots, call pi_tg_send_file with their local paths."],

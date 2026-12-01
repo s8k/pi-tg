@@ -1,24 +1,46 @@
 /**
  * File helpers for bidirectional image/file support (pi-tg #15):
  * cross-platform temp-directory creation, 12-byte image MIME sniffing,
- * inbound photo persistence, and outbound local-file validation/staging.
+ * inbound photo persistence, and outbound local-file staging.
  *
  * Pi-free on purpose (tests/boundary.test.ts): no pi package imports,
  * and zero new runtime dependencies.
+ *
+ * Outbound staging is stat-only: an OutFile is { path, filename, size,
+ * mimeType? } — file bytes are streamed from disk at send time
+ * (src/telegram-client.ts builds a ReadableStream from the file), keeping
+ * memory flat regardless of file size. preflightAndGroupFiles() re-validates
+ * and batch-packs staged files just before m3 delivery.
  */
-import { mkdtempSync, mkdirSync, statSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
 export interface OutFile {
-  bytes: Uint8Array;
+  /** Absolute path resolved at staging time. */
+  path: string;
+  /** Original basename used in the multipart body (never trusts network input). */
   filename: string;
+  /** Bytes on disk at staging time; preflightAndGroupFiles() re-stats and refreshes. */
+  size: number;
+  /** MIME type inferred at staging time; Telegram falls back to application/octet-stream. */
   mimeType?: string;
 }
 
 export type StageFileResult =
   | { ok: true; file: OutFile; resolvedPath: string }
   | { ok: false; displayPath: string; reason: string };
+
+export interface ExcludedFile {
+  path: string;
+  filename: string;
+  reason: string;
+}
+
+/** Largest Telegram media group (10 files per batch). */
+export const GROUP_MAX_FILES = 10;
+/** Largest cumulative batch size: 30 MB (safely below Telegram's 50 MB file limit). */
+export const GROUP_MAX_BYTES = 30 * 1024 * 1024;
 
 /** Human-readable byte size: `867 B`, `12.5 KB`, `60 MB`. */
 function formatBytes(n: number): string {
@@ -31,6 +53,49 @@ function formatBytes(n: number): string {
     return `${kb} KB`;
   }
   return `${n} B`;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".log": "text/plain",
+  ".md": "text/markdown",
+  ".json": "application/json",
+  ".xml": "application/xml",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".csv": "text/csv",
+  ".yaml": "text/yaml",
+  ".yml": "text/yaml",
+  ".toml": "text/toml",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".7z": "application/x-7z-compressed",
+  ".rar": "application/vnd.rar",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".svg": "image/svg+xml",
+};
+
+/**
+ * MIME type for a filename by extension (case-insensitive), or `undefined`
+ * for an unknown/absent extension — the caller falls back to
+ * application/octet-stream at send time.
+ */
+export function mimeFor(filename: string): string | undefined {
+  const lower = filename.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  if (dot < 0) return undefined;
+  return MIME_BY_EXT[lower.slice(dot)];
 }
 
 /**
@@ -101,11 +166,12 @@ export function saveInboundPhoto(
 }
 
 /**
- * Validate + read a local file for outbound delivery to Telegram. Never
- * throws: every failure is a typed `{ ok: false }` result (the caller logs a
- * ⚠️ warning and keeps going). Strips a single leading `@`, resolves against
- * `cwd`, and validates: exists/readable, regular file, non-empty, within
- * `maxFileBytes`.
+ * Validate a local file for outbound delivery to Telegram. Never throws:
+ * every failure is a typed `{ ok: false }` result (the caller logs a ⚠️
+ * warning and keeps going). Strips a single leading `@`, resolves against
+ * `cwd`, and validates: exists/readable (statSync + accessSync R_OK — no
+ * bytes are read at staging time), regular file, non-empty, within
+ * `maxFileBytes`. The returned OutFile carries path/filename/size/mimeType.
  */
 export function stageLocalFile(rawPath: string, cwd: string, maxFileBytes: number): StageFileResult {
   const cleaned = rawPath.trim().replace(/^@/, "").trim();
@@ -120,6 +186,11 @@ export function stageLocalFile(rawPath: string, cwd: string, maxFileBytes: numbe
     return { ok: false, displayPath, reason: code === "ENOENT" ? "file not found" : "unreadable file" };
   }
   if (!stat.isFile()) return { ok: false, displayPath, reason: "not a regular file" };
+  try {
+    accessSync(resolvedPath, constants.R_OK);
+  } catch {
+    return { ok: false, displayPath, reason: "unreadable file" };
+  }
   if (stat.size === 0) return { ok: false, displayPath, reason: "empty file" };
   if (stat.size > maxFileBytes)
     return {
@@ -127,11 +198,100 @@ export function stageLocalFile(rawPath: string, cwd: string, maxFileBytes: numbe
       displayPath,
       reason: `exceeds Telegram limit (${formatBytes(stat.size)} > ${formatBytes(maxFileBytes)})`,
     };
-  let bytes: Uint8Array;
-  try {
-    bytes = readFileSync(resolvedPath);
-  } catch {
-    return { ok: false, displayPath, reason: "unreadable file" };
+  return {
+    ok: true,
+    file: {
+      path: resolvedPath,
+      filename: basename(resolvedPath),
+      size: stat.size,
+      mimeType: mimeFor(resolvedPath),
+    },
+    resolvedPath,
+  };
+}
+
+/**
+ * Re-validate a staged OutFile and batch-pack it for m3 delivery. Each file
+ * is statSync'd again at send time (post-stage growth/deletion/truncation is
+ * caught here, per-file — one bad file never aborts its healthy siblings).
+ * A file that is missing/not-a-regular-file/unreadable/0-byte/over
+ * `maxFileBytes` goes to `excluded` with a reason; surviving files carry
+ * their refreshed `size`.
+ *
+ * Packing rules (in file order):
+ *   file.size > GROUP_MAX_BYTES → flushes any open batch, then the file alone
+ *   cur.length >= GROUP_MAX_FILES || curBytes + file.size > GROUP_MAX_BYTES
+ *     → flushes `cur`, starts a new batch with the current file
+ *   otherwise → appends to `cur`
+ * Files never get re-ordered.
+ */
+export function preflightAndGroupFiles(
+  files: OutFile[],
+  maxFileBytes: number,
+): { batches: OutFile[][]; excluded: ExcludedFile[] } {
+  const survivors: OutFile[] = [];
+  const excluded: ExcludedFile[] = [];
+  for (const file of files) {
+    let stat;
+    try {
+      stat = statSync(file.path);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      excluded.push({
+        path: file.path,
+        filename: file.filename,
+        reason: code === "ENOENT" ? "file not found" : "unreadable file",
+      });
+      continue;
+    }
+    if (!stat.isFile()) {
+      excluded.push({ path: file.path, filename: file.filename, reason: "not a regular file" });
+      continue;
+    }
+    try {
+      accessSync(file.path, constants.R_OK);
+    } catch {
+      excluded.push({ path: file.path, filename: file.filename, reason: "unreadable file" });
+      continue;
+    }
+    if (stat.size === 0) {
+      excluded.push({ path: file.path, filename: file.filename, reason: "empty file" });
+      continue;
+    }
+    if (stat.size > maxFileBytes) {
+      excluded.push({
+        path: file.path,
+        filename: file.filename,
+        reason: `exceeds Telegram limit (${formatBytes(stat.size)} > ${formatBytes(maxFileBytes)})`,
+      });
+      continue;
+    }
+    survivors.push({ ...file, size: stat.size });
   }
-  return { ok: true, file: { bytes, filename: basename(resolvedPath) }, resolvedPath };
+
+  const batches: OutFile[][] = [];
+  let cur: OutFile[] = [];
+  let curBytes = 0;
+  const flush = (): void => {
+    if (cur.length > 0) batches.push(cur);
+    cur = [];
+    curBytes = 0;
+  };
+  for (const file of survivors) {
+    if (file.size > GROUP_MAX_BYTES) {
+      flush();
+      batches.push([file]);
+      continue;
+    }
+    if (cur.length >= GROUP_MAX_FILES || curBytes + file.size > GROUP_MAX_BYTES) {
+      flush();
+      cur = [file];
+      curBytes = file.size;
+      continue;
+    }
+    cur.push(file);
+    curBytes += file.size;
+  }
+  flush();
+  return { batches, excluded };
 }

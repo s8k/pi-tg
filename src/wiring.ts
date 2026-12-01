@@ -62,6 +62,8 @@ export interface ClientLike {
   sendDocument?(chatId: number, file: OutFile, opts?: { disableNotification?: boolean }): Promise<{ message_id: number }>;
   /** Optional — present on the TelegramClient. Telegram requires 2..10 items per call. */
   sendMediaGroup?(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<{ message_id: number }[]>;
+  /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
+  sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
 
 // ── Out adapter: client + state tracking + persist ──
@@ -90,28 +92,25 @@ export function makeOut(client: ClientLike, state: TelegramState, persist: () =>
     },
     delete: (chatId, messageId) => client.deleteMessage(chatId, messageId),
     /**
-     * Outbound files: 1 → sendDocument; 2..10 → sendMediaGroup; >10 → batches
-     * of 10 (earlier batches silent, the last one notifies). All message_ids
-     * are recorded and persisted exactly once (per call).
+     * Outbound attachments — one batch: 1 → sendDocument; 2..10 →
+     * sendMediaGroup. The mirror owns batching, exclusion, and the
+     * notification accounting. All message_ids are recorded and persisted
+     * exactly once (per call).
      */
-    async sendFiles(chatId, files, opts) {
+    async sendFileBatch(chatId, batch, opts) {
       if (!client.sendDocument || !client.sendMediaGroup) throw new Error("client does not support file uploads");
+      const sent = batch.length === 1
+        ? [await client.sendDocument(chatId, batch[0]!, { disableNotification: opts?.disableNotification ?? false })]
+        : await client.sendMediaGroup(chatId, batch, { disableNotification: opts?.disableNotification ?? false });
       const ids: number[] = [];
-      const batches: OutFile[][] = [];
-      for (let i = 0; i < files.length; i += 10) batches.push(files.slice(i, i + 10));
-      for (let i = 0; i < batches.length; i++) {
-        const batch = batches[i]!;
-        const isLast = i === batches.length - 1;
-        const disableNotification = isLast ? opts?.disableNotification ?? false : true;
-        const sent = batch.length === 1
-          ? [await client.sendDocument(chatId, batch[0]!, { disableNotification })]
-          : await client.sendMediaGroup(chatId, batch, { disableNotification });
-        for (const m of sent) ids.push(m.message_id);
-      }
+      for (const m of sent) ids.push(m.message_id);
       for (const id of ids) state.addSent(id);
       await persist();
       return ids;
     },
+    sendChatAction: client.sendChatAction
+      ? async (chatId: number, action: "upload_document") => client.sendChatAction!(chatId, action)
+      : async () => false,
   };
 }
 
@@ -227,9 +226,16 @@ export function makeTelegramPi(deps: TelegramPiDeps): TelegramPi {
       void c.switchSession(path).catch(() => {});
     },
     waitForIdle: async () => {
-      const c = requireCtx();
-      if (!c.waitForIdle) throw new Error("no active Pi context");
-      await c.waitForIdle();
+      const c = ctx();
+      if (!c) throw new Error("no active Pi context");
+      if (c.waitForIdle) {
+        await c.waitForIdle();
+        return;
+      }
+      // Session contexts have no waitForIdle — when the session is idle the
+      // wait is a no-op; a busy session has nothing honest to wait on.
+      if (c.isIdle()) return;
+      throw new Error("no active Pi context");
     },
     compact(onDone, instructions) {
       requireCtx().compact({

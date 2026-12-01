@@ -1,7 +1,128 @@
 /** Structural fetch — the real global `fetch` satisfies it; tests inject a fake. */
+import { accessSync, constants, createReadStream, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { ReadableStream } from "node:stream/web";
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import type { TgBlock } from "./rich-blocks.ts";
 import type { OutFile } from "./files.ts";
+
+/** A staged file that cannot be sent (missing/unreadable/empty/not a file). Carries path + filename for per-file exclusion. */
+export class FileAccessError extends Error {
+  readonly filePath: string;
+  readonly filename: string;
+  readonly reason: string;
+  constructor(filePath: string, filename: string, reason: string) {
+    super(`${filename}: ${reason}`);
+    this.filePath = filePath;
+    this.filename = filename;
+    this.reason = reason;
+  }
+}
+
+/**
+ * 100%-ASCII filename header for multipart Content-Disposition. Any char
+ * that is unsupported in the header — control chars, DEL, quotes, and any
+ * non-ASCII code unit — is replaced with an underscore (never raw UTF-8 or
+ * unescaped quotes in headers).
+ */
+export function encodeMultipartFilename(name: string): string {
+  let safe = "";
+  for (const c of name) {
+    const code = c.codePointAt(0)!;
+    if (code < 0x20 || code > 0x7e || c === '"') { safe += "_"; continue; }
+    safe += c;
+  }
+  return `filename="${safe}"`;
+}
+
+/**
+ * Pre-validate + pre-encode a multipart body, then stream it via
+ * `ReadableStream.from` + `createReadStream` (flat memory, FD cleanup in
+ * `finally`). Used per attempt: the caller regenerates the stream each 429
+ * retry. Every file is statSync'd + accessSync'd here (before any fetch) —
+ * a failure throws `FileAccessError` immediately (no fetch call).
+ *
+ * `contentLength` is computed from the exact pre-encoded Uint8Array headers
+ * + the refreshed file stat size, so it always matches the body stream.
+ */
+export function buildMultipartStream(
+  files: OutFile[],
+  fields: Record<string, string>,
+): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
+  const boundary = `----pi-tg-${randomUUID()}`;
+  const te = new TextEncoder();
+  const CRLF = Buffer.from([0x0d, 0x0a]);
+  const closingBytes = te.encode(`--${boundary}--\r\n`);
+
+  // Pre-flight every file part (fresh stat per attempt, before any stream exists).
+  const prepared = files.map((file, i) => {
+    let stat;
+    try {
+      stat = statSync(file.path);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      throw new FileAccessError(file.path, file.filename, code === "ENOENT" ? "file not found" : "unreadable file");
+    }
+    if (!stat.isFile()) throw new FileAccessError(file.path, file.filename, "not a regular file");
+    try {
+      accessSync(file.path, constants.R_OK);
+    } catch {
+      throw new FileAccessError(file.path, file.filename, "unreadable file");
+    }
+    if (stat.size === 0) throw new FileAccessError(file.path, file.filename, "empty file");
+    const fieldName = files.length === 1 ? "document" : `f${i}`;
+    const encoded = encodeMultipartFilename(file.filename);
+    const mimeType = file.mimeType ?? "application/octet-stream";
+    const headerBytes = te.encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"; ${encoded}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+    );
+    return { file, headerBytes, size: stat.size };
+  });
+
+  const fieldParts = Object.entries(fields).map(([name, value]) => ({
+    headerBytes: te.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n`),
+    bodyBytes: te.encode(value),
+  }));
+
+  const contentLength =
+    fieldParts.reduce((n, p) => n + p.headerBytes.byteLength + p.bodyBytes.byteLength + 2, 0) +
+    prepared.reduce((n, p) => n + p.headerBytes.byteLength + p.size + 2, 0) +
+    closingBytes.byteLength;
+
+  const contentType = `multipart/form-data; boundary=${boundary}`;
+
+  const body = ReadableStream.from((async function* (): AsyncGenerator<Uint8Array> {
+    for (const part of fieldParts) {
+      yield part.headerBytes;
+      yield part.bodyBytes;
+      yield CRLF;
+    }
+    for (const fp of prepared) {
+      yield fp.headerBytes;
+      const s = createReadStream(fp.file.path, { start: 0, end: fp.size - 1 });
+      let received = 0;
+      try {
+        for await (const chunk of s) {
+          received += chunk.length;
+          yield chunk;
+        }
+        if (received < fp.size) {
+          throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
+        }
+      } catch (err) {
+        s.destroy();
+        if (err instanceof FileAccessError) throw err;
+        throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
+      } finally {
+        s.destroy();
+      }
+      yield CRLF;
+    }
+    yield closingBytes;
+  })());
+
+  return { body, contentType, contentLength };
+}
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -243,7 +364,7 @@ const MAX_429_RETRIES = 3;
  * retry (or a late success) ships stale state. They fail fast with
  * `retryAfter`; the caller (Mirror) paces the retry with fresh content.
  */
-const NO_429_RETRY = new Set<string>(["sendRichMessageDraft"]);
+const NO_429_RETRY = new Set<string>(["sendRichMessageDraft", "sendChatAction"]);
 
 export class TelegramClient {
   token: string;
@@ -424,20 +545,30 @@ export class TelegramClient {
   /**
    * Multipart POST (multipart/form-data) shared by the file-upload methods.
    * `buildForm()` is called FRESH on every attempt — a consumed FormData body
-   * cannot be re-sent, so the 429 retry rebuilds it. The body carries no
-   * manual content-type header (fetch sets the multipart boundary itself).
+   * cannot be re-sent, so the 429 retry rebuilds the stream from disk.
+   * `duplex: "half"` + `content-length` header for streamed bodies.
    * Shares call()'s response handling: JSON parse, ok:false → TgError,
-   * 429 → sleep retry_after & retry (max 3).
+   * 429 → sleep retry_after & retry (max 3). A pre-flight or mid-stream
+   * FileAccessError is rethrown DIRECTLY (never wrapped in TgNetworkError).
    */
-  private async callMultipart(method: string, buildForm: () => FormData): Promise<unknown> {
+  private async callMultipartStream(method: string, build: () => { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number }): Promise<unknown> {
     const url = `https://api.telegram.org/bot${this.token}/${method}`;
     const max429 = NO_429_RETRY.has(method) ? 0 : MAX_429_RETRIES;
     let attempt = 0;
     for (;;) {
+      const { body, contentType, contentLength } = build();
       let res: Response;
       try {
-        res = await this.fetchImpl(url, { method: "POST", body: buildForm() });
+        res = await this.fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": contentType, "content-length": String(contentLength) } as Record<string, string>,
+          body,
+          duplex: "half",
+        } as RequestInit);
       } catch (err) {
+        if (err instanceof FileAccessError) throw err;
+        const cause = (err as { cause?: unknown })?.cause;
+        if (cause instanceof FileAccessError) throw cause;
         throw new TgNetworkError(method, err);
       }
       let data: {
@@ -497,35 +628,38 @@ export class TelegramClient {
     return new Uint8Array(buf);
   }
 
-  /** Send one unmodified document (multipart/form-data). */
+  /**
+   * Send one unmodified document (multipart/form-data, streamed from disk).
+   * A pre-flight or mid-stream FileAccessError propagates directly (mirror
+   * catches it and excludes the file per-file).
+   */
   async sendDocument(chatId: number, file: OutFile, opts?: { disableNotification?: boolean }): Promise<TgSentMessage> {
-    const build = (): FormData => {
-      const form = new FormData();
-      form.append("chat_id", String(chatId));
-      form.append("document", new Blob([Uint8Array.from(file.bytes)], { type: file.mimeType ?? "application/octet-stream" }), file.filename);
-      if (opts?.disableNotification) form.append("disable_notification", "true");
-      return form;
-    };
-    const result = await this.callMultipart("sendDocument", build);
+    const fields: Record<string, string> = { chat_id: String(chatId) };
+    if (opts?.disableNotification) fields.disable_notification = "true";
+    const result = await this.callMultipartStream("sendDocument", () => buildMultipartStream([file], fields));
     return result as TgSentMessage;
   }
 
-  /** Send 2..10 unmodified documents as a media group (multipart/form-data). */
+  /** Send 2..10 unmodified documents as a media group (streamed from disk). */
   async sendMediaGroup(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<TgSentMessage[]> {
-    const build = (): FormData => {
-      const form = new FormData();
-      form.append("chat_id", String(chatId));
-      form.append(
-        "media",
-        JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
-      );
-      files.forEach((file, i) => {
-        form.append(`f${i}`, new Blob([Uint8Array.from(file.bytes)], { type: file.mimeType ?? "application/octet-stream" }), file.filename);
-      });
-      if (opts?.disableNotification) form.append("disable_notification", "true");
-      return form;
+    const fields: Record<string, string> = {
+      chat_id: String(chatId),
+      media: JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
     };
-    const result = await this.callMultipart("sendMediaGroup", build);
+    if (opts?.disableNotification) fields.disable_notification = "true";
+    const result = await this.callMultipartStream("sendMediaGroup", () => buildMultipartStream(files, fields));
     return result as TgSentMessage[];
+  }
+
+  /**
+   * Start an "upload_document" (etc.) chat action. Fire-and-forget from the
+   * caller's perspective — the mirror's heartbeat swallows rejections.
+   * Exempt from 429 sleep-and-retry (a short transient pause is not worth it).
+   */
+  sendChatAction(
+    chatId: number,
+    action: "upload_document" | "typing" | "upload_photo" | "upload_video" | "upload_audio" | "upload_voice" | "upload_video_note" | "record_video",
+  ): Promise<boolean> {
+    return this.call("sendChatAction", { chat_id: chatId, action }) as Promise<boolean>;
   }
 }

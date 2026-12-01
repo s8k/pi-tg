@@ -145,12 +145,14 @@ export interface Out {
   /** Ephemeral draft (blocks-tier; `thinking` blocks are allowed here — never in persistent sends). The same draftId refreshes in place. keepOnStop keeps the draft when Stop is pressed. */
   sendDraft(chatId: number, draftId: number, blocks: TgBlock[], canStop?: boolean, keepOnStop?: boolean): Promise<boolean>;
   /**
-   * Outbound attachments: sends `files` as Telegram documents (1 file →
-   * sendDocument; 2..10 → sendMediaGroup; >10 → batches of 10 — earlier
-   * batches silent, the last one notifies). Records every sent message_id in
-   * state and persists once; returns the ids in send order.
+   * Outbound attachments — ONE batch (1 file → sendDocument; 2..10 →
+   * sendMediaGroup). Records the sent message_ids in state and persists
+   * once (per batch call); returns the ids in send order. The mirror owns
+   * the batching/exclusion — this is transport, not policy.
    */
-  sendFiles(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]>;
+  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]>;
+  /** Short-lived chat-action heartbeat ("upload_document") — a no-op when unsupported. */
+  sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
 
 export interface BridgeDeps {

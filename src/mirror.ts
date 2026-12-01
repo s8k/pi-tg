@@ -75,7 +75,8 @@ import type { TelegramState } from "./state.ts";
 import type { OutputLevel, TelegramConfig } from "./config.ts";
 import { RICH_CAP, DRAFT_TAIL_CAP, escapeHtml, toolArgsJson, extractWhy, chunkText, type ToolState } from "./markdown.ts";
 import { mdToBlocks, foldBlocks, tailBlocks, chunkBlocks, blocksToPlainText, blocksLen, blockCount, type TgBlock } from "./rich-blocks.ts";
-import { TgError } from "./telegram-client.ts";
+import { TgError, FileAccessError } from "./telegram-client.ts";
+import { preflightAndGroupFiles, type ExcludedFile } from "./files.ts";
 import type { OutFile } from "./files.ts";
 
 export interface MirrorMessage {
@@ -406,6 +407,21 @@ export interface MirrorDeps {
   notify?: (msg: string, level?: "info" | "warning" | "error") => void;
 }
 
+/** The immutable per-run delivery snapshot — captured synchronously at
+ * the start of deliverFinalizedRun's run, replaced never (fields are read,
+ * never mutated). */
+interface RunSnapshot {
+  log: LogBlock[];
+  tail: string;
+  endKind: "clean" | "stop" | "error" | undefined;
+  endError: string | undefined;
+  tokens: { input: number; output: number };
+  files: OutFile[];
+  draftId: number;
+  bottom: BottomLine;
+  full: boolean;
+}
+
 /** A content part of an assistant message (text | thinking | toolCall). */
 interface ContentPart {
   type: string;
@@ -523,6 +539,15 @@ export class Mirror {
   // old promise must never hang the bridge behind a stale run)
   private settledPromise: Promise<void> | undefined;
   private settledResolve: (() => void) | undefined;
+  // Finalization (m1→m2→m3) — STABLE across runs: whenSettled() is re-bound
+  // per run by onAgentStart (so waiters never hang on a stale run), but a
+  // concurrent new run's draft may only spawn once the in-flight finalize
+  // has fully delivered (and isFinalizing() flips false). The chain is
+  // resolved strictly when the last queued finalize chain completes.
+  private finalizeChain: Promise<void> = Promise.resolve();
+  private finalizingCount = 0;
+  /** m3's "upload_document" heartbeat (t=0, then every 4s while m3 is in flight). */
+  private uploadHeartbeatTimer: unknown;
 
   constructor(deps: MirrorDeps) {
     this.deps = deps;
@@ -540,6 +565,24 @@ export class Mirror {
    */
   whenSettled(): Promise<void> {
     return this.settledPromise ?? Promise.resolve();
+  }
+
+  /**
+   * Resolves when every in-flight finalize chain completes — the mirror's
+   * finalization is the only stream that outlives the run's own settlement.
+   * Distinct from whenSettled() (run-scoped, re-bound by onAgentStart): a
+   * concurrent run starting mid-finalize must not steal this waiter. It is
+   * backed by finalizeChain, which is rebound at the START of each
+   * finalize() and resolves in the chain's finally — strictly after the
+   * sends and the held-draft spawn, never rejecting.
+   */
+  whenFinalized(): Promise<void> {
+    return this.finalizeChain;
+  }
+
+  /** True while a finalize chain is in flight (m1→m2→m3). */
+  isFinalizing(): boolean {
+    return this.finalizingCount > 0;
   }
 
   private markSettled(): void {
@@ -620,6 +663,7 @@ export class Mirror {
    */
   private ensureDraft(): boolean {
     if (this.draftId !== 0) return true; // a draft is already live for this run — reuse it
+    if (this.finalizingCount > 0) return false; // a finalize is in flight — the draft is held for the finalize-finally
     if (this.phase !== "work") return false;
     if (this.deps.cfg.level === "mute" || this.deps.getChatId() === undefined) return false;
     if (this.stableDraftId === 0) this.stableDraftId = this.newDraftId(); // first spawn of this load: pick a fresh random id
@@ -1035,66 +1079,206 @@ export class Mirror {
    * never runs — ONE persistent message (filtered blocks + tail + bottom
    * line), same notification rules; full = the 3-step split above.
    */
+  /**
+   * One run's finalization. Synchronously capture an IMMUTABLE snapshot, then
+   * chain the persistent sends onto finalizeChain — the sends run after any
+   * earlier run's chain completes (serialized), and the chain resolves in the
+   * finally, AFTER the sends and any held draft spawn. Early exits (mute /
+   * no chat) resolve the run immediately — this run's waiters settle and
+   * finalizeChain is never rebound.
+   */
   private async finalize(): Promise<void> {
     if (this.phase === "finalized") return;
     this.phase = "finalized";
     this.stopHeartbeat();
     this.clearErrorSettle(); // a finalization supersedes the pending error persistence
+    this.clearUploadHeartbeat();
     this.pending.clear(); // no further draft updates follow the run
-    // THIS run's resolver, captured: if a new run starts while our finalization
-    // is still in flight, onAgentStart swaps the promise — our late `finally`
-    // must release only our own waiters, not the new run's.
+    // THIS run's own resolver, captured BEFORE the live fields are cleared —
+    // the chain's finally must release only our own waiters, never a new
+    // run's.
     const settle = this.settledResolve;
+    if (this.deps.cfg.level === "mute") { settle?.(); return; }
+    const chatId = this.deps.getChatId();
+    if (chatId === undefined) { settle?.(); return; }
+    // Snapshot — immutable scalars + the log array copy, so work clearing the
+    // live fields later (e.g. a new run starting mid-finalize) can never
+    // affect delivery.
+    const bottom: BottomLine =
+      this.endKind === "clean"
+        ? { kind: "done" }
+        : this.endKind === "error"
+          ? { kind: "error", text: this.endError ?? "" }
+          : { kind: "aborted" };
+    // Outbound attachments: only a CLEAN end delivers them (a stop/error end
+    // drops everything staged — the user sees the end message, not the files).
+    const files = this.endKind === "clean" ? this.stagedFiles.map((s) => s.file) : [];
+    const snapshot: RunSnapshot = {
+      log: [...this.log],
+      tail: this.tail,
+      endKind: this.endKind,
+      endError: this.endError,
+      tokens: this.runTokens(),
+      files,
+      draftId: this.draftId,
+      bottom,
+      full: this.deps.cfg.level === "full",
+    };
+    this.stagedFiles = [];
+    this.draftId = 0;
+    this.finalizingCount++;
+    // Chain the sends: THIS run's finalization starts when any earlier
+    // finalize chain completes.
+    const chain = this.finalizeChain.then(() => this.deliverFinalizedRun(chatId, snapshot, settle));
+    // whenFinalized() must never hang or reject — the chain resolves in the
+    // finally of deliverFinalizedRun; finalize() rethrows so the caller
+    // (safe()/armErrorSettle) surfaces the send failure.
+    this.finalizeChain = chain.catch(() => {});
+    await chain;
+  }
+
+  /**
+   * The snapshot's sends (m1/m2/m3, full path) or the single persistent
+   * message (minimal path). In the finally: decrement finalizingCount,
+   * settle this run, spawn any held draft — then the chain resolves — so
+   * whenFinalized() fires only once all of it is done.
+   */
+  private async deliverFinalizedRun(
+    chatId: number,
+    snap: RunSnapshot,
+    settle: (() => void) | undefined,
+  ): Promise<void> {
     try {
-      if (this.deps.cfg.level === "mute") return;
-      const chatId = this.deps.getChatId();
-      if (chatId === undefined) return;
-      const bottom: BottomLine =
-        this.endKind === "clean"
-          ? { kind: "done" }
-          : this.endKind === "error"
-            ? { kind: "error", text: this.endError ?? "" }
-            : { kind: "aborted" };
-      // Outbound attachments: only a CLEAN end delivers them (a stop/error end
-      // drops everything staged — the user sees the end message, not the files).
-      const files = this.endKind === "clean" ? this.stagedFiles.map((s) => s.file) : [];
-      if (this.endKind === "clean" && this.deps.cfg.level === "full" && (this.tail.trim() !== "" || files.length > 0)) {
-        // step 1 — the completed state in the draft. Awaited so the client sees
-        // it before step 2 replaces the draft. Best effort: runDraftOnce
+      const { cfg } = this.deps;
+      if (snap.full && snap.endKind === "clean" && (snap.tail.trim() !== "" || snap.files.length > 0)) {
+        // step 1 — the completed state in the draft. Awaited so the client
+        // sees it before step 2 replaces the draft. Best effort: runDraftOnce
         // swallows failures (429/400) — the persistent messages still go out.
-        if (this.draftId)
-          await this.runDraftOnce(this.draftId, this.draftContent(bottom), false /* no Stop button — the run is over */);
+        if (snap.draftId)
+          await this.runDraftOnce(snap.draftId, this.draftContentFrom(snap.bottom, snap), false /* no Stop button — the run is over */);
         // step 2 — m1: the work log + the Completed marker (the answer is cut).
         // SILENT: the notification belongs to the final answer (m2)/attachments (m3) only.
-        await this.sendPersistent(chatId, mirrorBlocks(this.log, { bottom, tokens: this.runTokens() }), { disableNotification: true });
+        await this.sendPersistent(chatId, mirrorBlocks(snap.log, { bottom: snap.bottom, tokens: snap.tokens }), { disableNotification: true });
         // step 3 — m2: the final answer, its own message. SILENT when m3
         // notifies (the attachments' notification is the one the user feels).
-        if (this.tail.trim())
-          await this.sendPersistent(chatId, mdToBlocks(this.tail), { disableNotification: files.length > 0 });
+        if (snap.tail.trim())
+          await this.sendPersistent(chatId, mdToBlocks(snap.tail), { disableNotification: snap.files.length > 0 });
         // step 4 — m3: the staged files — the one send that notifies.
-        if (files.length > 0)
-          await this.sendFilesPersistent(chatId, files, { disableNotification: false });
+        if (snap.files.length > 0)
+          await this.deliverFiles(chatId, snap.files);
         return;
       }
-      // minimal (or a clean end with no answer and no files) = ONE persistent message:
-      // filtered blocks + tail + the end's bottom line. Same mechanics and
-      // notification rules as full — only the block filter changes by level.
-      const log = blocksForLevel(this.deps.cfg.level, this.log);
-      const tail = this.endKind === "error" && this.tail.trim() ? `${this.tail.trimEnd()}\n\n⚠ incomplete` : this.tail;
-      const blocks = mirrorBlocks(log, { tail, bottom, tokens: this.runTokens() }); // full content — chunked, never tail-capped
+      // minimal (or a clean end with no answer and no files) = ONE persistent
+      // message: filtered blocks + tail + the end's bottom line. Same mechanics
+      // and notification rules as full — only the block filter changes by level.
+      const log = blocksForLevel(cfg.level, snap.log);
+      const tail = snap.endKind === "error" && snap.tail.trim() ? `${snap.tail.trimEnd()}\n\n⚠ incomplete` : snap.tail;
+      const blocks = mirrorBlocks(log, { tail, bottom: snap.bottom, tokens: snap.tokens }); // full content — chunked, never tail-capped
       if (blocks.length > 0)
         // D4: a stop end's message is SILENT (no notification) — an error end
         // notifies (the error is the final word the user must see).
-        await this.sendPersistent(chatId, blocks, { disableNotification: this.endKind === "stop" || files.length > 0 });
-      if (files.length > 0)
-        await this.sendFilesPersistent(chatId, files, { disableNotification: false });
+        await this.sendPersistent(chatId, blocks, { disableNotification: snap.endKind === "stop" || snap.files.length > 0 });
+      if (snap.files.length > 0)
+        await this.deliverFiles(chatId, snap.files);
     } finally {
-      // Every exit path (mute level, no chat, sends done, sends threw after all
-      // retries) releases the settlement waiters — a hung promise would hang
-      // the bridge's poll loop forever.
+      this.finalizingCount--;
       settle?.();
-      this.draftId = 0; // no live draft anymore — the next run gets a fresh id
-      this.stagedFiles = []; // nothing staged survives the run — fresh runs start empty
+      // A new run may have been held (T6 draft) during the finalize — spawn
+      // its draft now (it is the only remaining spawn point for that run).
+      if (this.phase === "work") this.startRunDraft();
+    }
+  }
+
+  /**
+   * m3 — the staged attachments: the one send that notifies. Batching,
+   * exclusion, heartbeat, and 1-ping accounting live here; the send itself
+   * is per-batch over deps.out.sendFileBatch (transport). Exclusions are
+   * reported as ⚠️ lines — one per file, in order — and the notification
+   * rule is exactly-one-ping: a warning is silent whenever anything already
+   * notified, or whenever it is NOT the last warning.
+   */
+  private async deliverFiles(chatId: number, files: OutFile[]): Promise<void> {
+    if (files.length === 0) return;
+    const { batches, excluded: preflightExcluded } = preflightAndGroupFiles(files, this.deps.cfg.maxFileBytes);
+    const excluded: ExcludedFile[] = [...preflightExcluded];
+    let notified = false;
+    if (batches.length > 0) this.armUploadHeartbeat(chatId);
+    try {
+      for (let b = 0; b < batches.length; b++) {
+        const current = [...batches[b]!];
+        const isLastBatch = b === batches.length - 1;
+        const disableNotification = !isLastBatch;
+        let attempt = 0;
+        for (;;) {
+          if (current.length === 0) break;
+          try {
+            await this.deps.out.sendFileBatch(chatId, current, { disableNotification });
+            if (!disableNotification) notified = true;
+            break;
+          } catch (err) {
+            if (err instanceof FileAccessError) {
+              const idx = current.findIndex((f) => f.path === err.filePath);
+              if (idx >= 0) {
+                const [failed] = current.splice(idx, 1);
+                excluded.push({ path: failed!.path, filename: failed!.filename, reason: err.reason });
+                // retry the survivors immediately — no sleep
+                continue;
+              }
+            }
+            if (err instanceof TgError && err.code === 400) {
+              for (const f of current)
+                excluded.push({ path: f.path, filename: f.filename, reason: `rejected by Telegram: ${err.description ?? "unknown error"}` });
+              break;
+            }
+            attempt++;
+            if (attempt >= PERSIST_ATTEMPTS) {
+              const desc = err instanceof Error ? err.message : String(err);
+              for (const f of current) excluded.push({ path: f.path, filename: f.filename, reason: `failed to send — ${desc}` });
+              break;
+            }
+            const retryAfter = err instanceof TgError ? err.retryAfter : undefined;
+            await this.sleep(Math.max(RETRY_BACKOFF_MS[attempt - 1]!, retryAfter != null ? retryAfter * 1000 : 0));
+          }
+        }
+      }
+    } finally {
+      this.clearUploadHeartbeat();
+    }
+    for (let i = 0; i < excluded.length; i++) {
+      const { filename, reason } = excluded[i]!;
+      await this.deps.out.send(chatId, `⚠️ ${filename}: ${reason}`, {
+        parseMode: null,
+        disableNotification: notified || i < excluded.length - 1,
+      });
+    }
+  }
+
+  // ───────────────────── upload heartbeat (m3) ─────────────────────
+
+  /** Fire "upload_document" at t=0 and then every 4s while m3 is in flight. */
+  private armUploadHeartbeat(chatId: number): void {
+    this.clearUploadHeartbeat();
+    this.sendUploadChatAction(chatId);
+    this.uploadHeartbeatTimer = this.deps.setTimer(() => this.beatUpload(chatId), 4000);
+  }
+
+  private beatUpload(chatId: number): void {
+    this.sendUploadChatAction(chatId);
+    this.uploadHeartbeatTimer = this.deps.setTimer(() => this.beatUpload(chatId), 4000);
+  }
+
+  private sendUploadChatAction(chatId: number): void {
+    const fn = this.deps.out.sendChatAction;
+    if (!fn) return;
+    try {
+      void Promise.resolve(fn(chatId, "upload_document")).catch(() => {});
+    } catch { /* the heartbeat is best-effort */ }
+  }
+
+  private clearUploadHeartbeat(): void {
+    if (this.uploadHeartbeatTimer !== undefined) {
+      this.deps.clearTimer(this.uploadHeartbeatTimer);
+      this.uploadHeartbeatTimer = undefined;
     }
   }
 
@@ -1132,7 +1316,7 @@ export class Mirror {
     for (let attempt = 1; attempt <= PERSIST_ATTEMPTS; attempt++) {
       if (attempt > 1) {
         const retryAfter = lastErr instanceof TgError ? lastErr.retryAfter : undefined;
-        const delay = Math.max(RETRY_BACKOFF_MS[attempt - 2], retryAfter != null ? retryAfter * 1000 : 0);
+        const delay = Math.max(RETRY_BACKOFF_MS[attempt - 2]!, retryAfter != null ? retryAfter * 1000 : 0);
         await this.sleep(delay);
       }
       try {
@@ -1146,37 +1330,6 @@ export class Mirror {
     throw lastErr;
   }
 
-  /**
-   * m3 — the staged attachments: the one send that notifies. Same 3-attempt
-   * backoff discipline as sendPersistent (429 retryAfter honored). A 400
-   * (the server rejected the files — the same content cannot heal) is NOT
-   * retried: the user gets a plain ⚠️ line instead of m3, and the m1/m2
-   * messages already delivered are preserved.
-   */
-  private async sendFilesPersistent(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<void> {
-    const { out } = this.deps;
-    let lastErr: unknown;
-    for (let attempt = 1; attempt <= PERSIST_ATTEMPTS; attempt++) {
-      if (attempt > 1) {
-        const retryAfter = lastErr instanceof TgError ? lastErr.retryAfter : undefined;
-        const delay = Math.max(RETRY_BACKOFF_MS[attempt - 2], retryAfter != null ? retryAfter * 1000 : 0);
-        await this.sleep(delay);
-      }
-      try {
-        await out.sendFiles(chatId, files, opts);
-        return;
-      } catch (err) {
-        lastErr = err;
-        if (err instanceof TgError && err.code === 400) {
-          const description = err.description ?? "unknown error";
-          await out.send(chatId, `⚠️ File attachment rejected by Telegram: ${description}`, { parseMode: null });
-          return;
-        }
-      }
-    }
-    throw lastErr; // m1/m2 stand; the error surfaces via the caller's catch (mirror error notify)
-  }
-
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => this.deps.setTimer(() => resolve(), ms));
   }
@@ -1185,13 +1338,34 @@ export class Mirror {
 
   /** The single draft's full content: [log] [tail] [bottom line] — the log filtered by the level. */
   private content(bottom?: BottomLine): TgBlock[] {
-    const log = blocksForLevel(this.deps.cfg.level, this.log);
-    return mirrorBlocks(log, {
-      tail: this.tail,
+    return this.contentFrom(this.log, this.tail, this.runTokens(), bottom, true);
+  }
+
+  /** content() against an explicit snapshot (a finalize's immutable copy —
+   * the live fields may be replaced by a concurrent run). */
+  private contentFrom(
+    log: LogBlock[],
+    tail: string,
+    tokens: { input: number; output: number },
+    bottom: BottomLine | undefined,
+    heal: boolean,
+  ): TgBlock[] {
+    const blocks = blocksForLevel(this.deps.cfg.level, log);
+    return mirrorBlocks(blocks, {
+      tail,
       bottom: bottom ?? this.currentBottom(),
-      tokens: this.runTokens(),
-      heal: true, // the live draft parses IN-FLIGHT text — heal half-typed constructs
+      tokens,
+      heal,
     });
+  }
+
+  /** draftContent() against an immutable snapshot (the step-1 completed-state preview). */
+  private draftContentFrom(bottom: BottomLine, snap: RunSnapshot): TgBlock[] {
+    return tailBlocks(
+      foldBlocks(this.contentFrom(snap.log, snap.tail, snap.tokens, bottom, true), this.deps.cfg.codeFoldLines),
+      DRAFT_TAIL_CAP,
+      480,
+    );
   }
 
   /**
@@ -1337,7 +1511,7 @@ export class Mirror {
    */
   async pauseForDialog(): Promise<void> {
     if (this.endKind !== undefined) {
-      await this.whenSettled(); // final message first, dialog last
+      await this.whenFinalized(); // finalize in flight? wait for delivery — dialog last
       return;
     }
     if (!this.hasLiveDraft()) return;
@@ -1521,7 +1695,10 @@ export class Mirror {
     if (this.errorSettleTimer !== undefined) return;
     this.errorSettleTimer = this.deps.setTimer(() => {
       this.errorSettleTimer = undefined;
-      if (this.phase === "work" && this.endKind === "error") void this.finalize();
+      if (this.phase === "work" && this.endKind === "error")
+        void this.finalize().catch((err) => {
+          this.deps.notify?.(`mirror finalize failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+        });
     }, this.deps.cfg.errorSettleMs);
   }
 
