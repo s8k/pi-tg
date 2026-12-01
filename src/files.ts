@@ -31,6 +31,21 @@ export type StageFileResult =
   | { ok: true; file: OutFile; resolvedPath: string }
   | { ok: false; displayPath: string; reason: string };
 
+/** The kind of Telegram media an inbound attachment carried. */
+export type InboundMediaKind = "photo" | "document" | "video" | "audio" | "voice" | "animation";
+
+/** A persisted inbound attachment (src/files.ts saves it; the bridge turns it into prompt text + an optional image part). */
+export interface SavedAttachment {
+  /** Absolute path under tempDir (sanitized filename, mode 0o600). */
+  path: string;
+  /** True iff the bytes are a Pi-supported raster image (magic-byte sniffed) — only these get an inline ImageContent. */
+  isImage: boolean;
+  /** The sniffed (raster) or Telegram-declared MIME type. */
+  mimeType?: string;
+  /** base64 of the raw bytes — present only when isImage. */
+  base64?: string;
+}
+
 export interface ExcludedFile {
   path: string;
   filename: string;
@@ -41,6 +56,12 @@ export interface ExcludedFile {
 export const GROUP_MAX_FILES = 10;
 /** Largest cumulative batch size: 30 MB (safely below Telegram's 50 MB file limit). */
 export const GROUP_MAX_BYTES = 30 * 1024 * 1024;
+/**
+ * Public api.telegram.org getFile download cap: files larger than 20 MB
+ * cannot be downloaded by a bot at all. Pre-checking `file_size` against
+ * this fails fast with a clear message before the getFile call.
+ */
+export const TG_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 
 /** Human-readable byte size: `867 B`, `12.5 KB`, `60 MB`. */
 export function formatBytes(n: number): string {
@@ -101,11 +122,12 @@ export function mimeFor(filename: string): string | undefined {
 }
 
 /**
- * 12-byte magic-byte sniff for inbound Telegram photos. Telegram always
- * transcodes `message.photo` to JPEG, so the unknown/short default is JPEG —
- * the same behavior as the spec ("defaults to image/jpeg").
+ * 12-byte magic-byte sniff for the four Pi-supported raster image types
+ * (JPEG/PNG/GIF/WebP). Returns `undefined` on no match — callers that want
+ * a JPEG default (inbound `message.photo`, which Telegram always transcodes
+ * to JPEG) use `sniffImageMime` instead.
  */
-export function sniffImageMime(bytes: Uint8Array): { mimeType: string; ext: string } {
+export function sniffRasterImageMime(bytes: Uint8Array): { mimeType: string; ext: string } | undefined {
   // JPEG: FF D8 FF
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
     return { mimeType: "image/jpeg", ext: "jpg" };
@@ -130,7 +152,21 @@ export function sniffImageMime(bytes: Uint8Array): { mimeType: string; ext: stri
     bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
   )
     return { mimeType: "image/webp", ext: "webp" };
-  return { mimeType: "image/jpeg", ext: "jpg" };
+  return undefined;
+}
+
+/**
+ * 12-byte magic-byte sniff for inbound Telegram photos. Telegram always
+ * transcodes `message.photo` to JPEG, so the unknown/short default is JPEG —
+ * the same behavior as the spec ("defaults to image/jpeg").
+ */
+export function sniffImageMime(bytes: Uint8Array): { mimeType: string; ext: string } {
+  return sniffRasterImageMime(bytes) ?? { mimeType: "image/jpeg", ext: "jpg" };
+}
+
+/** True iff the MIME type is one of the four Pi-supported inline raster types. */
+export function isInlineImageMime(mimeType: string | undefined): boolean {
+  return mimeType === "image/jpeg" || mimeType === "image/png" || mimeType === "image/gif" || mimeType === "image/webp";
 }
 
 /**
@@ -165,6 +201,86 @@ export function saveInboundPhoto(
   const path = join(dir, `photo-${chatId}-${messageId}.${ext}`);
   writeFileSync(path, bytes, { mode: 0o600 });
   return { path, mimeType, base64: Buffer.from(bytes).toString("base64") };
+}
+
+/** Fallback extension per media kind when Telegram sends no file_name. */
+const INBOUND_FALLBACK_EXT: Record<InboundMediaKind, string> = {
+  photo: "jpg",
+  document: "bin",
+  video: "mp4",
+  audio: "mp3",
+  voice: "ogg",
+  animation: "mp4",
+};
+/** A few common Telegram-declared MIME types → extension (fallback-name only). */
+const INBOUND_EXT_BY_MIME: Record<string, string> = {
+  "audio/ogg": "ogg",
+  "audio/mpeg": "mp3",
+  "audio/mp4": "m4a",
+  "audio/wav": "wav",
+  "video/mp4": "mp4",
+  "video/quicktime": "mov",
+  "video/webm": "webm",
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/svg+xml": "svg",
+  "application/pdf": "pdf",
+  "application/zip": "zip",
+  "text/plain": "txt",
+};
+
+/**
+ * Sanitize a network-supplied filename for safe writing under tempDir:
+ * keep only the last path segment (never trust `/` or `..`), replace
+ * Windows-illegal and control characters with `_`, strip leading
+ * dots/spaces, cap the total length at 120 chars (preserving the
+ * extension), and fall back to `attachment.<ext>` when nothing survives.
+ */
+export function sanitizeInboundFilename(raw: string | undefined, fallbackExt: string): string {
+  const fallback = `attachment.${fallbackExt.replace(/^\./, "") || "bin"}`;
+  if (raw === undefined) return fallback;
+  const last = raw.split(/[/\\]/).pop() ?? "";
+  const cleaned = last.replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/^[\s.]+/, "");
+  if (cleaned === "") return fallback;
+  if (cleaned.length <= 120) return cleaned;
+  const ext = extname(cleaned);
+  if (ext.length >= 120) return cleaned.slice(0, 120); // degenerate: the extension alone is too long
+  return cleaned.slice(0, 120 - ext.length) + ext;
+}
+
+/**
+ * Persist a downloaded inbound attachment of ANY media kind. Photos
+ * delegate to saveInboundPhoto (`photo-<chat>-<msg>.<ext>`, always an
+ * image). Everything else is written UNMODIFIED to
+ * `file-<chat>-<msg>-<sanitizedName>` (mode 0o600); only a `document` whose
+ * magic bytes sniff as a Pi-supported raster image is reported as an image
+ * (mislabeled files — e.g. SVG bytes with an image/png MIME — never get an
+ * ImageContent, so vision APIs can't break on them).
+ */
+export function saveInboundAttachment(
+  dir: string,
+  chatId: number,
+  messageId: number,
+  bytes: Uint8Array,
+  meta: { mediaKind: InboundMediaKind; filename?: string; mimeType?: string },
+): SavedAttachment {
+  if (meta.mediaKind === "photo") {
+    const saved = saveInboundPhoto(dir, chatId, messageId, bytes);
+    return { path: saved.path, isImage: true, mimeType: saved.mimeType, base64: saved.base64 };
+  }
+  const fallbackExt = INBOUND_EXT_BY_MIME[meta.mimeType ?? ""] ?? INBOUND_FALLBACK_EXT[meta.mediaKind];
+  const safeName = sanitizeInboundFilename(meta.filename, fallbackExt);
+  const path = join(dir, `file-${chatId}-${messageId}-${safeName}`);
+  writeFileSync(path, bytes, { mode: 0o600 });
+  if (meta.mediaKind === "document") {
+    const raster = sniffRasterImageMime(bytes);
+    if (raster) {
+      return { path, isImage: true, mimeType: raster.mimeType, base64: Buffer.from(bytes).toString("base64") };
+    }
+  }
+  return { path, isImage: false, ...(meta.mimeType !== undefined ? { mimeType: meta.mimeType } : {}) };
 }
 
 /**

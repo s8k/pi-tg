@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   sniffImageMime,
+  sniffRasterImageMime,
+  isInlineImageMime,
+  sanitizeInboundFilename,
+  saveInboundAttachment,
   ensureTempDir,
   saveInboundPhoto,
   stageLocalFile,
@@ -12,7 +16,9 @@ import {
   preflightAndGroupFiles,
   GROUP_MAX_BYTES,
   GROUP_MAX_FILES,
+  TG_MAX_DOWNLOAD_BYTES,
   type OutFile,
+  type SavedAttachment,
 } from "../src/files.ts";
 
 // Temp dirs accumulate per test and are cleaned up in the file-level after() —
@@ -28,6 +34,123 @@ after(() => {
   for (const d of tempDirs) {
     try { rmSync(d, { recursive: true, force: true }); } catch { /* already gone */ }
   }
+});
+
+test("TG_MAX_DOWNLOAD_BYTES is the public getFile 20 MB cap", () => {
+  assert.equal(TG_MAX_DOWNLOAD_BYTES, 20 * 1024 * 1024);
+});
+
+test("sanitizeInboundFilename: traversal, Windows-illegal chars, control chars, long names, missing name", () => {
+  // path traversal — only the last segment survives, no / or ..
+  assert.equal(sanitizeInboundFilename("../../etc/passwd", "bin"), "passwd");
+  assert.ok(!sanitizeInboundFilename("../../etc/passwd", "bin").includes("/"));
+  assert.ok(!sanitizeInboundFilename("../../etc/passwd", "bin").includes(".."));
+  // backslash path prefix stripped; Windows-illegal chars replaced
+  assert.equal(sanitizeInboundFilename('a\\b\\my:file*?.xlsx', "xlsx"), "my_file__.xlsx");
+  // undefined / empty / only-dots → attachment.<fallbackExt>
+  assert.equal(sanitizeInboundFilename(undefined, "ogg"), "attachment.ogg");
+  assert.equal(sanitizeInboundFilename("", "ogg"), "attachment.ogg");
+  assert.equal(sanitizeInboundFilename("...", "ogg"), "attachment.ogg");
+  // fallbackExt with a leading dot is normalized
+  assert.equal(sanitizeInboundFilename(undefined, ".ogg"), "attachment.ogg");
+  // a 200-char basename is capped to ≤ 120 chars and keeps its extension
+  const long = "a".repeat(195) + ".docx";
+  const capped = sanitizeInboundFilename(long, "docx");
+  assert.ok(capped.length <= 120, `capped length ${capped.length} ≤ 120`);
+  assert.ok(capped.endsWith(".docx"), "the extension survives the cap");
+  // a name without an extension is capped to 120
+  assert.equal(sanitizeInboundFilename("b".repeat(200), "bin").length, 120);
+  // leading dots/spaces are stripped
+  assert.equal(sanitizeInboundFilename("  .hidden.md", "md"), "hidden.md");
+});
+
+test("sniffRasterImageMime: JPEG / PNG / GIF / WebP magic bytes; non-raster → undefined (never a JPEG default)", () => {
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(sniffRasterImageMime(jpeg), { mimeType: "image/jpeg", ext: "jpg" });
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  assert.deepEqual(sniffRasterImageMime(png), { mimeType: "image/png", ext: "png" });
+  const gif = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(sniffRasterImageMime(gif), { mimeType: "image/gif", ext: "gif" });
+  const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+  assert.deepEqual(sniffRasterImageMime(webp), { mimeType: "image/webp", ext: "webp" });
+  // non-raster bytes never default to JPEG
+  assert.equal(sniffRasterImageMime(new TextEncoder().encode("<svg></svg>")), undefined);
+  assert.equal(sniffRasterImageMime(new TextEncoder().encode("PK\\x03\\x04")), undefined);
+  assert.equal(sniffRasterImageMime(new Uint8Array([])), undefined);
+  // too-short magic prefixes
+  assert.equal(sniffRasterImageMime(new Uint8Array([0xff, 0xd8])), undefined);
+  // sniffImageMime keeps its JPEG default on top of the raster sniff
+  assert.deepEqual(sniffImageMime(new TextEncoder().encode("<svg></svg>")), { mimeType: "image/jpeg", ext: "jpg" });
+});
+
+test("isInlineImageMime: exactly the four Pi-supported raster MIME types", () => {
+  assert.equal(isInlineImageMime("image/jpeg"), true);
+  assert.equal(isInlineImageMime("image/png"), true);
+  assert.equal(isInlineImageMime("image/gif"), true);
+  assert.equal(isInlineImageMime("image/webp"), true);
+  assert.equal(isInlineImageMime("image/svg+xml"), false);
+  assert.equal(isInlineImageMime("image/heic"), false);
+  assert.equal(isInlineImageMime("application/pdf"), false);
+  assert.equal(isInlineImageMime(undefined), false);
+});
+
+test("saveInboundAttachment: photo delegates to saveInboundPhoto (isImage, base64)", () => {
+  const dir = tempDir("pi-tg-test-att-photo-");
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const att = saveInboundAttachment(dir, 7, 10, jpeg, { mediaKind: "photo" });
+  assert.equal(att.path, join(dir, "photo-7-10.jpg"));
+  assert.equal(att.isImage, true);
+  assert.equal(att.mimeType, "image/jpeg");
+  assert.equal(att.base64, Buffer.from(jpeg).toString("base64"));
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), jpeg);
+  const mode = statSync(att.path).mode & 0o777;
+  if (process.platform !== "win32") assert.equal(mode, 0o600);
+});
+
+test("saveInboundAttachment: document with PNG magic + filename → raster image (isImage, base64, 0o600)", () => {
+  const dir = tempDir("pi-tg-test-att-doc-png-");
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const att = saveInboundAttachment(dir, 7, 11, png, { mediaKind: "document", filename: "shot.png", mimeType: "image/png" });
+  assert.equal(att.path, join(dir, "file-7-11-shot.png"));
+  assert.equal(att.isImage, true);
+  assert.equal(att.mimeType, "image/png");
+  assert.equal(att.base64, Buffer.from(png).toString("base64"));
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), png, "exact bytes on disk");
+  const mode = statSync(att.path).mode & 0o777;
+  if (process.platform !== "win32") assert.equal(mode, 0o600);
+});
+
+test("saveInboundAttachment: mislabeled raster document (SVG bytes, image/png MIME) → NOT an image (Review Focus #2)", () => {
+  const dir = tempDir("pi-tg-test-att-doc-fake-");
+  const svg = new TextEncoder().encode("<svg></svg>");
+  const att = saveInboundAttachment(dir, 7, 12, svg, { mediaKind: "document", filename: "fake.png", mimeType: "image/png" });
+  assert.equal(att.path, join(dir, "file-7-12-fake.png"));
+  assert.equal(att.isImage, false, "magic bytes govern isImage — non-raster bytes never produce an ImageContent");
+  assert.equal(att.base64, undefined);
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), svg, "the raw (non-raster) bytes are persisted");
+});
+
+test("saveInboundAttachment: .xlsx document → file-<chat>-<msg>-<name>, exact bytes, isImage false", () => {
+  const dir = tempDir("pi-tg-test-att-doc-xlsx-");
+  const xlsx = new TextEncoder().encode("PK\\x03\\x04fake-xlsx");
+  const att = saveInboundAttachment(dir, 7, 13, xlsx, { mediaKind: "document", filename: "Q1 report.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  assert.equal(att.path, join(dir, "file-7-13-Q1 report.xlsx"), "the sanitized original filename (with space) is preserved");
+  assert.equal(att.isImage, false);
+  assert.equal(att.base64, undefined);
+  assert.equal(att.mimeType, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), xlsx, "exact bytes on disk");
+  const mode = statSync(att.path).mode & 0o777;
+  if (process.platform !== "win32") assert.equal(mode, 0o600);
+});
+
+test("saveInboundAttachment: voice with no filename → attachment.ogg fallback, isImage false", () => {
+  const dir = tempDir("pi-tg-test-att-voice-");
+  const ogg = new TextEncoder().encode("OggS");
+  const att = saveInboundAttachment(dir, 7, 14, ogg, { mediaKind: "voice", mimeType: "audio/ogg" });
+  assert.equal(att.path, join(dir, "file-7-14-attachment.ogg"));
+  assert.equal(att.isImage, false);
+  assert.equal(att.base64, undefined);
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), ogg);
 });
 
 test("sniffImageMime: JPEG / PNG / GIF / WebP magic bytes, unknown → jpeg default", () => {
