@@ -21,8 +21,8 @@ rule mechanically.
 | Module | Responsibility |
 |---|---|
 | `src/config.ts` | config load/save, env token override, sanitize (id cap, sent-ids cap, `maxFileBytes`) |
-| `src/files.ts` | temp dir creation (`ensureTempDir`), 12-byte image MIME sniff, inbound photo persistence (`saveInboundPhoto`), outbound file validation/staging (`stageLocalFile`) |
-| `src/telegram-client.ts` | Bot API calls, 429 retry, poller loop + offset management |
+| `src/files.ts` | temp dir creation (`ensureTempDir`), 12-byte image MIME sniff, inbound photo persistence (`saveInboundPhoto`), outbound stat-only staging (`stageLocalFile` — no file bytes buffered), MIME map (`mimeFor`), batch packing (`preflightAndGroupFiles` — ≤ 10 files / ≤ 30 MB per batch, oversized files alone) |
+| `src/telegram-client.ts` | Bot API calls, 429 retry, poller loop + offset management; streamed multipart uploads (`ReadableStream.from` + `duplex: "half"`, never buffered) with pre-flight `FileAccessError`, and `sendChatAction` (`upload_document` heartbeat) |
 | `src/rich-blocks.ts` | the blocks tier: `TgBlock`/`TgRichText` types, cost model, `inlineToRichText`, `mdToBlocks`, `tailBlocks`/`chunkBlocks` @32k, `blocksToPlainText` (pure) |
 | `src/markdown.ts` | survivors: `richUnits` block skeleton, `chunkText` plain-rung chunking, work-log helpers (`toolArgsJson` / `extractWhy`) |
 | `src/thinking.ts` | `supportedThinkingLevels(model)` — mirror of Pi’s selection logic (pure) |
@@ -32,8 +32,8 @@ rule mechanically.
 | `src/gpu.ts` | NVIDIA GPU temp/util/memory probe for `/status` (never throws, bounded timeout) |
 | `src/router.ts` | update → typed action (pure) |
 | `src/command-args.ts` | `/tg internal …` encode/parse (pure) |
-| `src/session-bridge.ts` | all phone-command logic behind the `TelegramPi` interface |
-| `src/mirror.ts` | Pi events → one blocks draft per turn (footer, 17 s heartbeat) + blocks→plain finalization |
+| `src/session-bridge.ts` | all phone-command logic behind the `TelegramPi` interface; event-driven prompt queue (sync push + single-flight drain, `isFinalizing`/`whenFinalized`), `/stop` queue clearing, `dispose()` lifecycle |
+| `src/mirror.ts` | Pi events → one blocks draft per turn (footer, 17 s heartbeat) + blocks→plain finalization; immutable run snapshot, per-batch m3 sends with 1-ping notification, upload heartbeat, `isFinalizing()`/`whenFinalized()` |
 | `src/onboarding.ts` | QR rendering, token validation, pairing selector title, pairing texts (pure) |
 | `src/state.ts` | per-instance state: offset, sent ids, list caches |
 | `src/wiring.ts` | `makeOut` / `makeTelegramPi` adapters (structural Pi mirrors) |

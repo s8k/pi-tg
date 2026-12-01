@@ -120,9 +120,13 @@ Pi Coding Agent ⇄ Pi-Tg (extension) ⇄ Telegram Bot API ⇄ Telegram (phone)
   **documents**, byte-for-byte. It is active only while the bot is paired and
   the output level is not `mute`; a silent bot cannot show gallery
   attachments. A run's staged attachments land as the run's final message,
-  after the work log and the final answer. Files the agent reports as
-  skipped (missing, empty, or oversized) show up as ⚠️ lines in the work log
-  instead of failing the LLM call.
+  after the work log and the final answer — packed into batches of at most
+  10 files / 30 MB (a file over 30 MB goes out alone), streamed from disk
+  rather than buffered in memory. Files the agent reports as skipped
+  (missing, empty, or oversized) show up as ⚠️ lines in the work log
+  instead of failing the LLM call, and each skipped file is excluded on
+  its own — healthy siblings in the same batch still go out. A file that
+  vanishes mid-upload is dropped the same way.
 
 The outbound limit is `maxFileBytes` in the config file (default 50 MB,
 clamped to 1 MB–2 GB).
