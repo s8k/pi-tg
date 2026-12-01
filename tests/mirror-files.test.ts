@@ -3,7 +3,10 @@
 // (m3) at the clean end; m1 carries the skipped-file warnings; stop/error
 // ends drop everything staged; mid-run segments (dialog pause / queued-message
 // move) and provider auto-retry carryover preserve the staged set.
-import { test } from "node:test";
+import { test, after } from "node:test";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { Mirror, type MirrorMessage } from "../src/mirror.ts";
 import { TgError, FileAccessError } from "../src/telegram-client.ts";
@@ -13,11 +16,6 @@ import type { FakeOutCall } from "./fake-pi.ts";
 import type { TgBlock } from "../src/rich-blocks.ts";
 
 type H = ReturnType<typeof makeMirrorDeps>;
-
-// Real temp files (the send path re-stats and streams — fake paths no longer work).
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 const tmpDir = mkdtempSync(join(tmpdir(), "pi-tg-mfiles-"));
 const file = (name: string, size = 16): OutFile => {
@@ -630,4 +628,109 @@ test("a concurrent TUI-started run's draft is held until finalize() finishes, th
   await endP;
   await tick();
   assert.ok(draftCalls(h).length > beforeNewRun, "the held draft spawns after finalize() finishes");
+});
+
+test("pauseForDialog while finalizing (a concurrent TUI run started mid-m3): waits for m3 so the dialog lands below it", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  let released = false;
+  const gates: (() => void)[] = [];
+  const realBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }) => {
+    if (!released) await new Promise<void>((r) => gates.push(r));
+    return realBatch(chatId, batch, opts);
+  };
+  const release = (): void => {
+    released = true;
+    gates.splice(0).forEach((g) => g());
+  };
+
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("shot.png"), "/proj/shot.png");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  assert.ok(gates.length > 0, "m3 is in flight (SendFileBatch gated)");
+
+  // A concurrent TUI run starts mid-m3 (new run owns the draft; endKind cleared)
+  m.onAgentStart();
+  await tick();
+
+  // The dialog must wait for Run 1's m3 — not slip ahead of it.
+  let paused = false;
+  const pauseP = m.pauseForDialog().then(() => {
+    paused = true;
+  });
+  await tick();
+  await tick();
+  assert.equal(paused, false, "pauseForDialog waits for the in-flight m3");
+
+  release();
+  await pauseP;
+  await endP;
+  assert.equal(paused, true, "pauseForDialog finishes once m3 is delivered");
+  assert.equal(filesCalls(h).length, 1, "m3 delivered exactly once");
+});
+
+test("m3 exclusion: a surviving file gets a FRESH retry budget (prior transient attempts reset)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  const bad = file("bad.png");
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(bad, "/proj/bad.png");
+  m.stageFile(file("good.png"), "/proj/good.png");
+  // call 0: transient 500 on [bad, good]
+  // call 1: bad excluded (mid-stream FileAccessError)
+  // call 2: transient 500 on [good] (survivor — fresh budget: one 1 s backoff)
+  // call 3: transient 500 on [good] (fresh budget: one 2 s backoff)
+  // call 4: success (fresh budget — without the reset the survivor would be exhausted here)
+  h.out.sendFileBatchFailScript = (attempt, batch) => {
+    if (attempt === 0) return new TgError("sendDocument", 500, "Internal Server Error");
+    if (attempt === 1) return new FileAccessError(bad.path, "bad.png", "file changed during upload");
+    if (attempt === 2 || attempt === 3) return new TgError("sendDocument", 500, "Internal Server Error");
+    return undefined;
+  };
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  h.advance(1500); // fire the 1 s backoff → call 1 starts
+  await tick(); await tick();
+  h.advance(1500); // fire the survivor's 1 s backoff → call 3 starts
+  await tick(); await tick(); await tick();
+  h.advance(2500); // fire the survivor's 2 s backoff → call 4
+  await tick(); await tick(); await tick();
+  await endP;
+  await tick();
+  assert.equal(h.out.sendFileBatchAttempts, 5, "call 0 transient, call 1 bad excluded, call 2 transient, call 3 transient, call 4 success");
+  const b = batchesCall(h);
+  assert.equal(b.length, 1, "the survivor sends (fresh budget)");
+  assert.deepEqual(b[0]?.files?.map((f) => f.filename), ["good.png"]);
+});
+
+test("same-basename files in different directories: both staged and delivered (dedup is by path, not basename)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  const dirA = join(tmpDir, "a"); mkdirSync(dirA);
+  const dirB = join(tmpDir, "b"); mkdirSync(dirB);
+  const pa = join(dirA, "out.png"); writeFileSync(pa, Buffer.alloc(16, 0x61));
+  const pb = join(dirB, "out.png"); writeFileSync(pb, Buffer.alloc(16, 0x61));
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile({ path: pa, filename: "out.png", size: 16 }, pa);
+  m.stageFile({ path: pb, filename: "out.png", size: 16 }, pb);
+  await driveToEnd(m, "ok");
+  const b = batchesCall(h);
+  assert.equal(b.length, 1, "one m3 batch");
+  assert.equal(b[0]?.files?.length, 2, "both files sent — same basename, different paths");
+  assert.equal(b[0]?.files?.[0]?.filename, "out.png");
+  assert.equal(b[0]?.files?.[1]?.filename, "out.png");
+});
+// Clean up the temp dir — 1 file per test run would accumulate ~150 MB otherwise.
+after(() => {
+  try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* already gone */ }
 });

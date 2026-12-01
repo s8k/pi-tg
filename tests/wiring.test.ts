@@ -879,6 +879,34 @@ test("makeTelegramPi: waitForIdle — no cmdCtx and sessionCtx.isIdle() → reso
   await t.waitForIdle(); // must resolve, not throw
 });
 
+test("makeTelegramPi: waitForIdle — no cmdCtx and sessionCtx busy → rejects (nothing honest to wait on)", async () => {
+  const pi: PiLike = {
+    sendUserMessage: () => {},
+    setSessionName: () => {},
+    getSessionName: () => undefined,
+    setModel: async () => true,
+    setThinkingLevel: () => {},
+    getCommands: () => [],
+  };
+  const busyCtx = makeFakeCtx({ isIdle: () => false }) as Partial<CtxLike>;
+  delete busyCtx.waitForIdle;
+  const t = makeTelegramPi({ pi, getCmdCtx: () => undefined, getSessionCtx: () => busyCtx as CtxLike, listSessions: async () => [] });
+  await assert.rejects(() => t.waitForIdle(), /no active Pi context/);
+});
+
+test("makeTelegramPi: waitForIdle — no ctx at all → rejects", async () => {
+  const pi: PiLike = {
+    sendUserMessage: () => {},
+    setSessionName: () => {},
+    getSessionName: () => undefined,
+    setModel: async () => true,
+    setThinkingLevel: () => {},
+    getCommands: () => [],
+  };
+  const t = makeTelegramPi({ pi, getCmdCtx: () => undefined, getSessionCtx: () => undefined, listSessions: async () => [] });
+  await assert.rejects(() => t.waitForIdle(), /no active Pi context/);
+});
+
 test("makeTelegramPi: sendPrompt with images → content array + expandPromptTemplates: false", () => {
   const sent: { content: unknown; opts?: unknown }[] = [];
   const pi: PiLike = {

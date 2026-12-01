@@ -416,11 +416,25 @@ export class SessionBridge {
     this.startTimer = t;
   }
 
-  private waitForRunStart(): Promise<void> {
-    // Always queue a waiter — the race with whenFinalized() in the drain
-    // must actually wait for a run to start (agent_start/settle/dispose/the
-    // fallback timer); a fast-resolve here would spin the drain forever.
-    return new Promise<void>((resolve) => this.agentStartWaiters.push(resolve));
+  /**
+   * A run-start wait, with a cancel handle. Always queues a waiter — the
+   * race with whenFinalized() in the drain must actually wait for a run to
+   * start (agent_start/settle/dispose/the fallback timer); a fast-resolve
+   * here would spin the drain forever. `cancel()` removes the waiter when
+   * the other side of a Promise.race wins the race (a leaked waiter would
+   * fire stale waiters on the next agent_start).
+   */
+  private waitForRunStart(): { promise: Promise<void>; cancel: () => void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    const cancel = (): void => {
+      const idx = this.agentStartWaiters.indexOf(resolve);
+      if (idx >= 0) this.agentStartWaiters.splice(idx, 1);
+    };
+    this.agentStartWaiters.push(resolve);
+    return { promise, cancel };
   }
 
   /**
@@ -466,7 +480,12 @@ export class SessionBridge {
         if (this.disposed || this.pendingPrompts.length === 0) return;
         // 1. A run is starting — the queue holds until agent_start fires.
         if (this.startingRun) {
-          await this.waitForRunStart();
+          const { promise, cancel } = this.waitForRunStart();
+          try {
+            await promise;
+          } finally {
+            cancel();
+          }
           if (this.disposed) return;
           continue;
         }
@@ -480,21 +499,53 @@ export class SessionBridge {
         }
         // 3. Finalize in flight (pi is idle) — wait for the delivery, with
         // a concurrent TUI onAgentStart racing in as the winner.
-        if (this.deps.isFinalizing?.()) {
-          await Promise.race([
-            this.deps.whenFinalized?.() ?? Promise.resolve(),
-            this.waitForRunStart(),
-          ]);
+        if (this.deps.isFinalizing?.() && this.deps.whenFinalized) {
+          const runStart = this.waitForRunStart();
+          try {
+            await Promise.race([this.deps.whenFinalized(), runStart.promise]);
+          } finally {
+            // Finalize won the race — the run-start waiter is stale and
+            // must not leak (it would fire on the next agent_start).
+            runStart.cancel();
+          }
           if (this.disposed) return;
           continue;
         }
-        // 4. Idle & ready — dispatch the first one with "now"; hold the rest
-        // until the run starts, then steer them (checked in order).
+        // 4. Idle & ready — dispatch the first one with "now".
+        // B6: a manual compaction is in flight (pi.isIdle() === true while
+        // the compaction runs) — reject every queued prompt with the same
+        // notice the direct prompt path uses, re-raise the compact draft
+        // (a plain send dismisses it), and exit — the queue is empty.
+        if (this.compactState) {
+          const compact = this.compactState;
+          for (const p of this.pendingPrompts.splice(0)) {
+            this.deps.pi.notifyUi("pi-tg: queued prompt rejected — compaction is in progress", "error");
+            await this.deps.out
+              .send(p.chatId, "🗜 Compaction already in progress — resend your prompt after it finishes")
+              .catch(() => {});
+          }
+          if (compact.draftId !== 0)
+            void this.deps.out.sendDraft(compact.chatId, compact.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+          return;
+        }
         const first = this.pendingPrompts.shift()!;
         this.markStartingRun();
         this.deps.onPromptAccepted?.();
-        this.deps.pi.sendPrompt(first.text, "now", first.images);
-        if (this.pendingPrompts.length > 0) await this.waitForRunStart();
+        try {
+          this.deps.pi.sendPrompt(first.text, "now", first.images);
+        } catch (err) {
+          // The prompt did not start (pi rejected it synchronously — stale
+          // context, invalid delivery). Release the run-start gap so the
+          // queue is not held for 2 s by a phantom run, report the loss,
+          // and re-loop so the remaining prompts keep draining (the
+          // failed prompt was already shifted off the queue, so the
+          // loop is bounded by the queue length).
+          this.releaseStartingRun();
+          const msg = err instanceof Error ? err.message : String(err);
+          this.deps.pi.notifyUi(`pi-tg: ${msg}`, "error");
+          await this.deps.out.send(first.chatId, `⚠️ ${escapeHtml(msg)}`).catch(() => {});
+          continue;
+        }
       }
     } finally {
       this.drainRunning = false;
@@ -647,8 +698,10 @@ export class SessionBridge {
     }
   }
 
-  /** Top-level entry: never throws; failures become a ⚠ message + TUI notice. */
+  /** Top-level entry: never throws; failures become a ⚠ message + TUI notice.
+   * A disposed bridge (session replacement / shutdown) never dispatches. */
   async dispatch(action: TgAction): Promise<void> {
+    if (this.disposed) return;
     if (action.kind === "ignore") return;
     try {
       await this.handle(action);

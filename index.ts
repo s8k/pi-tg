@@ -562,6 +562,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
     const old = pollPromise;
     stopping = true;
     pollAbort?.abort(); // end the old in-flight long poll at once
+    bridge?.dispose(); // a stale bridge must never dispatch — before the old poller settles
     if (old) await old.catch(() => {});
     // A session replacement can happen while we were waiting above — in that
     // case this handler's ctx is stale and must not be used any more.
@@ -739,6 +740,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // the loop backs off and retries instead of dying.
       stopping = true;
       pollAbort?.abort();
+      bridge?.dispose(); // a stale bridge must never dispatch
       // Unpaired: drain any backlog that piled up while the bot was offline so
       // it doesn't spam one "not paired" reply per stale message on startup.
       // (A /start pressed while offline is skipped too — the user re-presses it.)

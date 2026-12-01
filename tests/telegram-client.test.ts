@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { TelegramClient, TgError, TgNetworkError, pollLoop, encodeMultipartFilename } from "../src/telegram-client.ts";
+import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TelegramClient, TgError, TgNetworkError, pollLoop, encodeMultipartFilename, buildMultipartStream, FileAccessError } from "../src/telegram-client.ts";
 import type { FetchLike, InputRichMessage } from "../src/telegram-client.ts";
 import { BOT_COMMANDS } from "../src/bot-commands.ts";
 import { makeFakeFetch } from "./fake-fetch.ts";
@@ -536,11 +539,6 @@ test("downloadFile: fetch rejection → TgNetworkError(\"downloadFile\")", async
   await assert.rejects(c.downloadFile("photos/file_0.jpg"), (e: unknown) => e instanceof TgNetworkError && e.method === "downloadFile");
 });
 
-import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { FileAccessError } from "../src/telegram-client.ts";
-
 function freshFile(dir: string, name: string, bytes: number | string): { path: string; filename: string; size: number } {
   const p = join(dir, name);
   writeFileSync(p, typeof bytes === "string" ? bytes : Buffer.alloc(bytes, 0x61));
@@ -644,6 +642,45 @@ test("sendDocument: pre-flight failures throw FileAccessError with 0 fetch calls
   }
 });
 
+test("sendDocument: a network error wraps the FileAccessError in the .cause chain → unwrapped", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const p = join(dir, "wrapped.bin");
+  writeFileSync(p, Buffer.alloc(64, 0x61));
+  // A single-level wrap (Undici-style) and a multi-level wrap (aggregate)
+  // must both surface the FileAccessError — never a TgNetworkError.
+  for (const wrap of [1, 3]) {
+    const inner = new FileAccessError(p, "wrapped.bin", "file changed during upload");
+    let err: unknown = inner;
+    for (let i = 0; i < wrap; i++) err = new Error("wrapper " + i, { cause: err });
+    const ff = makeFakeFetch(async () => {
+      throw err;
+    });
+    const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+    await assert.rejects(
+      c.sendDocument(7, { path: p, filename: "wrapped.bin", size: 64 }),
+      (e: unknown) => {
+        assert.ok(e instanceof FileAccessError, "got " + e);
+        assert.equal(e.filePath, p);
+        return true;
+      },
+    );
+  }
+});
+
+test("sendDocument: a plain network failure → TgNetworkError (no wrapped cause)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const p = join(dir, "net.bin");
+  writeFileSync(p, Buffer.alloc(64, 0x61));
+  const ff = makeFakeFetch(async () => {
+    throw new Error("ECONNRESET");
+  });
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await assert.rejects(
+    c.sendDocument(7, { path: p, filename: "net.bin", size: 64 }),
+    (e: unknown) => e instanceof TgNetworkError,
+  );
+});
+
 test("sendDocument: file truncated mid-stream → FileAccessError, FD closed, then sendable again", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
   const p = join(dir, "mid.bin");
@@ -668,10 +705,25 @@ test("sendDocument: file truncated mid-stream → FileAccessError, FD closed, th
   unlinkSync(p);
 });
 
-test("encodeMultipartFilename: quotes + UTF-8 → ASCII-only filename=, unsupported chars → _", () => {
+test("encodeMultipartFilename: quotes + UTF-8 → WHATWG fallback + RFC 5987 filename*", () => {
   const encoded = encodeMultipartFilename('café "1".png');
   assert.ok(/^[\x20-\x7e]*$/.test(encoded), "encoded header must be 100% ASCII");
-  assert.equal(encoded, 'filename="caf_ _1_.png"', "unsupported chars (é, quotes) become _");
+  assert.equal(
+    encoded,
+    `filename="caf%C3%A9 %221%22.png"; filename*=UTF-8''caf%C3%A9%20%221%22.png`,
+    "quotes → %22, non-ASCII → percent-encoded fallback + filename* preservation",
+  );
+});
+
+test("encodeMultipartFilename: pure-ASCII names stay unchanged (no filename*)", () => {
+  assert.equal(encodeMultipartFilename("report.pdf"), 'filename="report.pdf"');
+  assert.equal(encodeMultipartFilename("a file (1).png"), 'filename="a file (1).png"');
+});
+
+test("encodeMultipartFilename: control chars percent-encoded in the fallback", () => {
+  const encoded = encodeMultipartFilename("a\u0007b\u001fc.png");
+  assert.ok(/^[\x20-\x7e]*$/.test(encoded), "encoded header must be 100% ASCII");
+  assert.ok(encoded.includes('filename="a%07b%1Fc.png"'), encoded);
 });
 
 test("sendDocument: UTF-8 + space filename → ASCII-only headers + exact content-length", async () => {
@@ -695,7 +747,14 @@ test("sendDocument: UTF-8 + space filename → ASCII-only headers + exact conten
   for (const line of headerLines.split("\r\n")) {
     assert.ok(/^[\x20-\x7e]*$/.test(line), `header line must be ASCII: ${line}`);
   }
-  assert.ok(text.includes('filename="caf_ 1.png"'), "non-ASCII filename is underscore-replaced for the wire");
+  assert.ok(
+    text.includes('filename="caf%C3%A9 1.png"'),
+    `fallback percent-encoded: ${text}`,
+  );
+  assert.ok(
+    text.includes("filename*=UTF-8''caf%C3%A9%201.png"),
+    "filename* preserves the original name",
+  );
 });
 
 test("sendChatAction: POSTs { chat_id, action } — and does NOT retry on 429", async () => {
@@ -711,4 +770,13 @@ test("sendChatAction: 200 → resolves without throwing", async () => {
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: true } }));
   const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
   assert.equal(await c.sendChatAction(7, "upload_document"), true);
+});
+test("buildMultipartStream: throws when a file has no field name (explicit fieldNames, never inferred)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const p = join(dir, "x.png");
+  writeFileSync(p, Buffer.alloc(16, 0x61));
+  const file = { path: p, filename: "x.png", size: 16 };
+  assert.throws(() => buildMultipartStream([file], {}, []), /missing field name for file #0/);
+  // an explicit field name is accepted
+  assert.ok(buildMultipartStream([file], { chat_id: "7" }, ["document"]));
 });

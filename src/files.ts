@@ -14,7 +14,7 @@
  */
 import { accessSync, constants, mkdtempSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 
 export interface OutFile {
   /** Absolute path resolved at staging time. */
@@ -92,10 +92,12 @@ const MIME_BY_EXT: Record<string, string> = {
  * application/octet-stream at send time.
  */
 export function mimeFor(filename: string): string | undefined {
-  const lower = filename.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  if (dot < 0) return undefined;
-  return MIME_BY_EXT[lower.slice(dot)];
+  // extname, not a raw string's lastIndexOf — a dotfile like ".json"
+  // has no extension (extname(".json") === "") and must not classify
+  // as application/json.
+  const ext = extname(filename).toLowerCase();
+  if (ext === "") return undefined;
+  return MIME_BY_EXT[ext];
 }
 
 /**
@@ -204,7 +206,7 @@ export function stageLocalFile(rawPath: string, cwd: string, maxFileBytes: numbe
       path: resolvedPath,
       filename: basename(resolvedPath),
       size: stat.size,
-      mimeType: mimeFor(resolvedPath),
+      mimeType: mimeFor(basename(resolvedPath)),
     },
     resolvedPath,
   };

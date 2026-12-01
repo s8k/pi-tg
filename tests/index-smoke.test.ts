@@ -1679,10 +1679,12 @@ test("smoke: a Telegram prompt sent while m3 is in flight queues, then dispatche
   // m3 finishes → the drain dispatches the queued prompt ("now") and the new
   // run's draft spawns — strictly after finalize completed
   releaseSendDocument();
-  // The dispatch must happen when the finalize resolves (ms), NOT after the
-  // 2 s pre-agent_start fallback — without the isFinalizing/whenFinalized
-  // wiring the prompt only escapes via that 2 s timer, which this 1 s window
-  // rejects.
+  // The dispatch must happen when the finalize resolves (ms). Without the
+  // isFinalizing/whenFinalized wiring, the prompt dispatches immediately below
+  // (before m3 finishes) — the assertion above ('the prompt is NOT dispatched
+  // while m3 is in flight') fails, which is what actually guards the wiring;
+  // this 1 s window then also rejects a dispatch that only escapes via the
+  // 2 s pre-agent_start fallback.
   await waitFor(() => sentMessages.includes("hello again"), "the queued prompt dispatches after m3", 1000);
   await waitFor(
     () => calls.filter((c) => c.method === "sendRichMessageDraft").length > draftsAtPrompt,

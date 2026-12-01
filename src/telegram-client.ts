@@ -20,19 +20,42 @@ export class FileAccessError extends Error {
 }
 
 /**
- * 100%-ASCII filename header for multipart Content-Disposition. Any char
- * that is unsupported in the header — control chars, DEL, quotes, and any
- * non-ASCII code unit — is replaced with an underscore (never raw UTF-8 or
- * unescaped quotes in headers).
+ * 100%-ASCII filename header for multipart Content-Disposition (WHATWG
+ * `FormData` escaping): `"` → %22, `\r` → %0D, `\n` → %0A, and any other
+ * non-ASCII code unit (> 0x7e or < 0x20) percent-encoded via
+ * `encodeURIComponent`. When non-ASCII was present, also appends an RFC 5987
+ * `filename*=UTF-8''<rfc5987>` so the original name survives the round trip.
  */
 export function encodeMultipartFilename(name: string): string {
   let safe = "";
+  let hasNonAscii = false;
   for (const c of name) {
     const code = c.codePointAt(0)!;
-    if (code < 0x20 || code > 0x7e || c === '"') { safe += "_"; continue; }
+    if (c === '"' || c === "\r" || c === "\n") {
+      safe += c === '"' ? "%22" : c === "\r" ? "%0D" : "%0A";
+      continue;
+    }
+    if (code > 0x7e) {
+      hasNonAscii = true; // true non-ASCII — the RFC 5987 extension preserves it
+      safe += encodeURIComponent(c);
+      continue;
+    }
+    if (code < 0x20) {
+      safe += encodeURIComponent(c); // control chars — fallback-only, no filename*
+      continue;
+    }
     safe += c;
   }
-  return `filename="${safe}"`;
+  const fallback = `filename="${safe}"`;
+  if (!hasNonAscii) return fallback;
+  return `${fallback}; filename*=UTF-8''${rfc5987(name)}`;
+}
+
+/** RFC 5987 value-string percent-encoding — encodeURIComponent leaves only
+ * attr-char chars unencoded (RFC 5987 §3: `!`, `#-+`, `-:`, `<->`, `]-~`,
+ * `_`), which is exactly what filename* accepts. */
+function rfc5987(name: string): string {
+  return encodeURIComponent(name);
 }
 
 /**
@@ -44,10 +67,15 @@ export function encodeMultipartFilename(name: string): string {
  *
  * `contentLength` is computed from the exact pre-encoded Uint8Array headers
  * + the refreshed file stat size, so it always matches the body stream.
+ *
+ * `fieldNames` is the per-file multipart field name (`document` for
+ * sendDocument, `f<i>` for sendMediaGroup) — explicit so the transport is
+ * never coupled to array length.
  */
 export function buildMultipartStream(
   files: OutFile[],
   fields: Record<string, string>,
+  fieldNames: string[],
 ): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
   const boundary = `----pi-tg-${randomUUID()}`;
   const te = new TextEncoder();
@@ -70,7 +98,8 @@ export function buildMultipartStream(
       throw new FileAccessError(file.path, file.filename, "unreadable file");
     }
     if (stat.size === 0) throw new FileAccessError(file.path, file.filename, "empty file");
-    const fieldName = files.length === 1 ? "document" : `f${i}`;
+    const fieldName = fieldNames[i];
+    if (fieldName === undefined) throw new Error(`missing field name for file #${i}`);
     const encoded = encodeMultipartFilename(file.filename);
     const mimeType = file.mimeType ?? "application/octet-stream";
     const headerBytes = te.encode(
@@ -110,7 +139,6 @@ export function buildMultipartStream(
           throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
         }
       } catch (err) {
-        s.destroy();
         if (err instanceof FileAccessError) throw err;
         throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
       } finally {
@@ -567,8 +595,16 @@ export class TelegramClient {
         } as RequestInit);
       } catch (err) {
         if (err instanceof FileAccessError) throw err;
-        const cause = (err as { cause?: unknown })?.cause;
-        if (cause instanceof FileAccessError) throw cause;
+        // Walk the .cause chain (bounded, cycle-guard) — Undici may wrap the
+        // failure a level or two deep; the preflight/mid-stream failure must
+        // reach the caller as the FileAccessError it is.
+        let cur: unknown = err;
+        for (let depth = 0; depth < 16 && cur !== undefined && cur !== null; depth++) {
+          const cause = (cur as { cause?: unknown } | undefined)?.cause;
+          if (cause instanceof FileAccessError) throw cause;
+          if (cause === cur || cause === undefined || cause === null) break;
+          cur = cause;
+        }
         throw new TgNetworkError(method, err);
       }
       let data: {
@@ -636,7 +672,7 @@ export class TelegramClient {
   async sendDocument(chatId: number, file: OutFile, opts?: { disableNotification?: boolean }): Promise<TgSentMessage> {
     const fields: Record<string, string> = { chat_id: String(chatId) };
     if (opts?.disableNotification) fields.disable_notification = "true";
-    const result = await this.callMultipartStream("sendDocument", () => buildMultipartStream([file], fields));
+    const result = await this.callMultipartStream("sendDocument", () => buildMultipartStream([file], fields, ["document"]));
     return result as TgSentMessage;
   }
 
@@ -647,7 +683,9 @@ export class TelegramClient {
       media: JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
     };
     if (opts?.disableNotification) fields.disable_notification = "true";
-    const result = await this.callMultipartStream("sendMediaGroup", () => buildMultipartStream(files, fields));
+    const result = await this.callMultipartStream("sendMediaGroup", () =>
+      buildMultipartStream(files, fields, files.map((_, i) => `f${i}`)),
+    );
     return result as TgSentMessage[];
   }
 

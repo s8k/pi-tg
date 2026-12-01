@@ -98,6 +98,7 @@ export function makeOut(client: ClientLike, state: TelegramState, persist: () =>
      * exactly once (per call).
      */
     async sendFileBatch(chatId, batch, opts) {
+      if (batch.length === 0) return []; // degenerate — never a transport call
       if (!client.sendDocument || !client.sendMediaGroup) throw new Error("client does not support file uploads");
       const sent = batch.length === 1
         ? [await client.sendDocument(chatId, batch[0]!, { disableNotification: opts?.disableNotification ?? false })]

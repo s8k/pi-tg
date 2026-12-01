@@ -419,7 +419,7 @@ interface RunSnapshot {
   files: OutFile[];
   draftId: number;
   bottom: BottomLine;
-  full: boolean;
+  level: OutputLevel;
 }
 
 /** A content part of an assistant message (text | thinking | toolCall). */
@@ -1092,7 +1092,6 @@ export class Mirror {
     this.phase = "finalized";
     this.stopHeartbeat();
     this.clearErrorSettle(); // a finalization supersedes the pending error persistence
-    this.clearUploadHeartbeat();
     this.pending.clear(); // no further draft updates follow the run
     // THIS run's own resolver, captured BEFORE the live fields are cleared —
     // the chain's finally must release only our own waiters, never a new
@@ -1122,7 +1121,7 @@ export class Mirror {
       files,
       draftId: this.draftId,
       bottom,
-      full: this.deps.cfg.level === "full",
+      level: this.deps.cfg.level,
     };
     this.stagedFiles = [];
     this.draftId = 0;
@@ -1150,7 +1149,7 @@ export class Mirror {
   ): Promise<void> {
     try {
       const { cfg } = this.deps;
-      if (snap.full && snap.endKind === "clean" && (snap.tail.trim() !== "" || snap.files.length > 0)) {
+      if (snap.level === "full" && snap.endKind === "clean" && (snap.tail.trim() !== "" || snap.files.length > 0)) {
         // step 1 — the completed state in the draft. Awaited so the client
         // sees it before step 2 replaces the draft. Best effort: runDraftOnce
         // swallows failures (429/400) — the persistent messages still go out.
@@ -1171,7 +1170,7 @@ export class Mirror {
       // minimal (or a clean end with no answer and no files) = ONE persistent
       // message: filtered blocks + tail + the end's bottom line. Same mechanics
       // and notification rules as full — only the block filter changes by level.
-      const log = blocksForLevel(cfg.level, snap.log);
+      const log = blocksForLevel(snap.level, snap.log);
       const tail = snap.endKind === "error" && snap.tail.trim() ? `${snap.tail.trimEnd()}\n\n⚠ incomplete` : snap.tail;
       const blocks = mirrorBlocks(log, { tail, bottom: snap.bottom, tokens: snap.tokens }); // full content — chunked, never tail-capped
       if (blocks.length > 0)
@@ -1221,6 +1220,9 @@ export class Mirror {
               if (idx >= 0) {
                 const [failed] = current.splice(idx, 1);
                 excluded.push({ path: failed!.path, filename: failed!.filename, reason: err.reason });
+                // fresh retry budget for the survivors — prior transient
+                // retries must not shrink their attempts
+                attempt = 0;
                 // retry the survivors immediately — no sleep
                 continue;
               }
@@ -1338,7 +1340,7 @@ export class Mirror {
 
   /** The single draft's full content: [log] [tail] [bottom line] — the log filtered by the level. */
   private content(bottom?: BottomLine): TgBlock[] {
-    return this.contentFrom(this.log, this.tail, this.runTokens(), bottom, true);
+    return this.contentFrom(this.log, this.tail, this.runTokens(), bottom, true, this.deps.cfg.level);
   }
 
   /** content() against an explicit snapshot (a finalize's immutable copy —
@@ -1349,8 +1351,9 @@ export class Mirror {
     tokens: { input: number; output: number },
     bottom: BottomLine | undefined,
     heal: boolean,
+    level: OutputLevel,
   ): TgBlock[] {
-    const blocks = blocksForLevel(this.deps.cfg.level, log);
+    const blocks = blocksForLevel(level, log);
     return mirrorBlocks(blocks, {
       tail,
       bottom: bottom ?? this.currentBottom(),
@@ -1362,7 +1365,7 @@ export class Mirror {
   /** draftContent() against an immutable snapshot (the step-1 completed-state preview). */
   private draftContentFrom(bottom: BottomLine, snap: RunSnapshot): TgBlock[] {
     return tailBlocks(
-      foldBlocks(this.contentFrom(snap.log, snap.tail, snap.tokens, bottom, true), this.deps.cfg.codeFoldLines),
+      foldBlocks(this.contentFrom(snap.log, snap.tail, snap.tokens, bottom, true, snap.level), this.deps.cfg.codeFoldLines),
       DRAFT_TAIL_CAP,
       480,
     );
@@ -1510,6 +1513,10 @@ export class Mirror {
    * correct.
    */
   async pauseForDialog(): Promise<void> {
+    // A finalize is in flight (m1/m2/m3 running) — the dialog must land below
+    // it, and the new run's onAgentStart may have cleared endKind/draftId
+    // already, so do NOT branch on them first: wait for the sends to finish.
+    if (this.finalizingCount > 0) await this.whenFinalized();
     if (this.endKind !== undefined) {
       await this.whenFinalized(); // finalize in flight? wait for delivery — dialog last
       return;
