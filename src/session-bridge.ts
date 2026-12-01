@@ -148,9 +148,11 @@ export interface Out {
    * Outbound attachments — ONE batch (1 file → sendDocument; 2..10 →
    * sendMediaGroup). Records the sent message_ids in state and persists
    * once (per batch call); returns the ids in send order. The mirror owns
-   * the batching/exclusion — this is transport, not policy.
+   * the batching/exclusion — this is transport, not policy. When maxFileBytes
+   * is provided the transport re-checks the cap per attempt (a file that grew
+   * past it since preflight throws FileAccessError — never streams it).
    */
-  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]>;
+  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<number[]>;
   /** Short-lived chat-action heartbeat ("upload_document") — a no-op when unsupported. */
   sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
@@ -188,6 +190,16 @@ export interface BridgeDeps {
    * wires it to the current mirror; optional (tests leave it unset).
    */
   onDraftStopped?: (draftId: number) => void;
+  /**
+   * The bridge aborted the run while its preflight was still in flight (before
+   * pi's agent_start): index.ts wires it to the current mirror — the mirror
+   * retires the T6 early draft (heartbeat + settlement promise) so no spinner
+   * leaks and waitForIdle/stampAfterIdle resolve. Called regardless of
+   * whether the stop came from the native button (which also fires
+   * onDraftStopped) — the early draft is over either way. Optional (tests
+   * leave it unset).
+   */
+  onPreflightAbort?: () => void;
   /** Dialog mirroring host (absent when mirrorDialogs is off or tests don't exercise it). */
   dialogs?: DialogsPort;
   /**
@@ -349,6 +361,12 @@ export class SessionBridge {
   private drainRunning = false;
   /** True between pi.sendPrompt(..., "now") and onAgentStart / onAgentSettled / the 2 s preflight fallback. */
   private startingRun = false;
+  /** True while a run WE started is still in flight (set by onAgentStart, cleared by the settle that matches it, or dispose). Distinguishes Run 1's wrap-up settle from a later run's run-start gap. */
+  private agentRunning = false;
+  /** Set by /stop in the preflight window: when the run finally starts (agent_start), abort it immediately — pi.abort() before agent_start is a complete no-op (AgentSession.abort() only sets the abort flag once the run exists). Cleared by markStartingRun/onAgentStart/onAgentSettled/dispose. */
+  private abortOnStart = false;
+  /** Expiry for abortOnStart: the flag is only valid for the preflight window — if the run never starts (preflight failure: no agent_start, no agent_settled), the flag must die with the window or it would abort the NEXT unrelated run (a TUI prompt, a /skill). Unref'd. */
+  private abortOnStartTimer: ReturnType<typeof setTimeout> | undefined;
   /** Resolved by onAgentStart/onAgentSettled/dispose/the fallback timer — wakes a drain waiting for the run to start. */
   private agentStartWaiters: (() => void)[] = [];
   private startTimer: ReturnType<typeof setTimeout> | undefined;
@@ -364,6 +382,9 @@ export class SessionBridge {
     this.pendingPrompts = [];
     this.clearStartingRunTimer();
     this.startingRun = false;
+    this.agentRunning = false;
+    this.abortOnStart = false;
+    this.clearAbortOnStartTimer();
     const waiters = this.agentStartWaiters;
     this.agentStartWaiters = [];
     for (const w of waiters) w();
@@ -371,14 +392,37 @@ export class SessionBridge {
 
   /**
    * The run started (index.ts, agent_start): unblocks the drain — the run now
-   * owns the queue. Also fires from onAgentSettled (a preflight failure before
-   * agent_start must not leave a drain hanging).
+   * owns the queue. Also fires from onAgentSettled when no run we started is
+   * still in flight (a preflight failure before agent_start must not leave a
+   * drain hanging).
    */
   onAgentStart(): void {
+    // A run we launched is now in flight: its settle (or dispose) is what
+    // clears this flag. A later stale settle must NOT touch startingRun.
+    this.agentRunning = true;
+    if (this.abortOnStart) {
+      // The user asked to stop THIS run — abort it the moment it starts
+      // (a pi.abort() during preflight was a no-op: the abort flag only
+      // exists once the run exists).
+      this.abortOnStart = false;
+      this.deps.pi.abort();
+    }
+    this.clearAbortOnStartTimer(); // the flag is consumed or expired — either way the timer is done
     this.releaseStartingRun();
   }
 
   onAgentSettled(): void {
+    this.abortOnStart = false; // a run settled — there is nothing left to abort
+    this.clearAbortOnStartTimer();
+    if (this.agentRunning) {
+      // The settle belongs to the run we started — Run 1's wrap-up, not Run 2's
+      // run-start gap (Run 2 may still be under async preflight: pi flipped
+      // neither isIdle nor the event stream yet). Clear the flag and leave
+      // startingRun alone — releasing it here would dispatch the pending
+      // prompt into a still-starting run ("Agent is already processing").
+      this.agentRunning = false;
+      return;
+    }
     this.releaseStartingRun();
   }
 
@@ -397,6 +441,32 @@ export class SessionBridge {
     }
   }
 
+  /** Clear the abortOnStart expiry (idempotent). */
+  private clearAbortOnStartTimer(): void {
+    if (this.abortOnStartTimer !== undefined) {
+      clearTimeout(this.abortOnStartTimer);
+      this.abortOnStartTimer = undefined;
+    }
+  }
+
+  /**
+   * Arm the abortOnStart expiry: the flag is only valid while the run's
+   * preflight can still start it (the same 2 s window as the startingRun
+   * fallback). If the preflight FAILED (no agent_start, no agent_settled),
+   * the flag must not outlive the window — it would abort the NEXT unrelated
+   * run (a TUI prompt, a /skill command). Unref'd so it never holds the
+   * process open.
+   */
+  private armAbortOnStartExpiry(): void {
+    this.clearAbortOnStartTimer();
+    const t = setTimeout(() => {
+      this.abortOnStart = false;
+      this.abortOnStartTimer = undefined;
+    }, 2000);
+    t.unref?.();
+    this.abortOnStartTimer = t;
+  }
+
   /**
    * Arm the "a run is starting" gap: the run may not start (preflight failure)
    * — after 2 s the gap is released so the queue can proceed with the next
@@ -404,6 +474,8 @@ export class SessionBridge {
    */
   private markStartingRun(): void {
     this.startingRun = true;
+    this.abortOnStart = false;
+    this.clearAbortOnStartTimer();
     this.clearStartingRunTimer();
     const t = setTimeout(() => {
       this.startingRun = false;
@@ -944,18 +1016,40 @@ export class SessionBridge {
               .catch(() => {});
           return; // the final "⚠️ Compaction cancelled" comes via finishCompact
         }
-        if (pi.isIdle() && this.pendingPrompts.length > 0) {
+        if (pi.isIdle() && !this.startingRun && this.pendingPrompts.length > 0) {
           this.pendingPrompts = [];
           await out.send(action.chatId, "⏹️ Cleared queued message(s).");
           return;
         }
-        if (pi.isIdle()) await out.send(action.chatId, "Nothing to stop — session is idle.");
-        else {
-          pi.abort();
-          if (action.draftId !== undefined) this.deps.onDraftStopped?.(action.draftId); // the run's draft id is suppressed until the mirror's can_stop=false reset packet
-          const stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
-          if (stopMsg !== undefined) void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️"); // waits for the aborted turn to end
+        if (pi.isIdle() && !this.startingRun) {
+          await out.send(action.chatId, "Nothing to stop — session is idle.");
+          return;
         }
+        // A run is active or starting (preflight in flight — pi.isIdle() is
+        // still true while the prompt is under async preflight): abort it.
+        // Queued prompts must not launch a new run after the aborted one
+        // settles — discard the queue.
+        this.pendingPrompts = [];
+        if (action.draftId !== undefined) this.deps.onDraftStopped?.(action.draftId); // the run's draft id is suppressed until the mirror's can_stop=false reset packet
+        if (pi.isIdle()) {
+          // PREFLIGHT in flight: pi.abort() is a complete no-op —
+          // AgentSession.abort() only sets the abort flag once the run exists
+          // (inside the try in _startRun), and _startRun would reset the flag
+          // anyway. The run will start and run unless we abort it from
+          // onAgentStart. Also retire the T6 early draft (with or without the
+          // native button — the draft is over either way): stop its heartbeat
+          // and settle its promise so waitForIdle/stampAfterIdle resolve and no
+          // spinner leaks; release the run-start gap so a second /stop (or the
+          // drain) is a clean no-op.
+          this.abortOnStart = true;
+          this.armAbortOnStartExpiry(); // preflight failure → no agent_start → the flag must not outlive the window
+          this.releaseStartingRun();
+          this.deps.onPreflightAbort?.();
+        } else {
+          pi.abort();
+        }
+        const stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
+        if (stopMsg !== undefined) void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️"); // waits for the aborted turn to end
         return;
       }
       case "level_mute":
@@ -1200,6 +1294,11 @@ export class SessionBridge {
       await out.send(chatId, "⚡️ Agent is busy — send /stop first, then retry.");
       return;
     }
+    // A resource command (skill/template) starts its OWN run — it is not the
+    // run the user asked to stop: reset abortOnStart or onAgentStart would
+    // abort this command's run the moment it starts.
+    this.abortOnStart = false;
+    this.clearAbortOnStartTimer();
     try {
       pi.runCommand(d.name, d.args);
     } catch (err) {

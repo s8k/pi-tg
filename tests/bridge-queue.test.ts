@@ -247,6 +247,158 @@ test("onAgentSettled releases the run-start gap (a preflight failure before agen
   assert.equal(s.pi.sentPrompts[1]!.text, "C");
 });
 
+test("a stale agent_settled from Run 1 must not release Run 2's startingRun gap (task C survives)", async () => {
+  const s = setup(true); // Run 1 is live (busy)
+  const bridge = new SessionBridge(s.deps);
+  bridge.onAgentStart(); // Run 1 started
+  // Run 1's confirming message_end — pi flips isIdle; the burst arrives
+  s.pi.opts.busy = false;
+  const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches as now");
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
+  assert.equal(s.pi.sentPrompts.length, 1, "C holds behind B's run-start gap");
+  assert.equal(queuedCount(bridge), 1);
+  // Run 1's WRAP-UP agent_settled arrives — it belongs to Run 1, not to B's gap.
+  bridge.onAgentSettled();
+  await tick(); await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1, "C must NOT dispatch on the stale settle");
+  assert.equal(queuedCount(bridge), 1, "C is still queued");
+  // Run B starts — the gap releases — C steers into B's run
+  s.pi.opts.busy = true;
+  bridge.onAgentStart();
+  await tick(); await tick(); await tick();
+  assert.deepEqual(s.pi.sentPrompts.map((p) => p.text), ["B", "C"], "C steers into B's run");
+  assert.equal(s.pi.sentPrompts[1]!.deliverAs, "steer");
+  await dispatchP;
+});
+
+test("/stop while a run is ACTIVE (pre-agent_start) clears the queue — no new run launches after the abort", async () => {
+  const s = setup(); // Run B just dispatched — busy flips only when pi starts the run
+  const bridge = new SessionBridge(s.deps);
+  const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches as now");
+  // pi flipped isIdle (the run exists, pre-agent_start) — no agent_start yet
+  s.pi.opts.busy = true;
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
+  assert.equal(queuedCount(bridge), 1, "C holds behind the run-start gap");
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(queuedCount(bridge), 0, "the queue must be discarded on stop");
+  assert.equal(lastSend(s.out), "⏹️ Stopping…", "the stop ack goes out");
+  await tick(); await tick(); await tick();
+  assert.deepEqual(s.pi.sentPrompts.map((p) => p.text), ["B"], "no new run for C after the abort");
+  await dispatchP;
+});
+
+test("/stop on the T6 early draft during preflight retires the draft and says Stopping (not 'Nothing to stop')", async () => {
+  const s = setup();
+  const retired: number[] = [];
+  s.deps.onDraftStopped = (draftId: number) => { retired.push(draftId); };
+  const bridge = new SessionBridge(s.deps);
+  const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches as now (preflight in flight, pi still idle)");
+  // the owner taps Stop on the spinner draft the T6 early-draft spawned
+  await bridge.dispatch({ kind: "stop", chatId: 7, draftId: 42 });
+  assert.deepEqual(retired, [42], "the early draft is retired — its spinner stops heartbeating");
+  assert.equal(lastSend(s.out), "⏹️ Stopping…", "the stop ack goes out — not 'Nothing to stop'");
+  await dispatchP;
+});
+
+test("/stop during preflight arms abortOnStart — the starting run is aborted the moment agent_start fires", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1, "B dispatched as now");
+  assert.equal(s.pi.abortCalls, 0);
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(s.pi.abortCalls, 0, "a preflight stop aborts nothing synchronously (pi.abort() is a no-op until the run exists)");
+  assert.equal(lastSend(s.out), "⏹️ Stopping…");
+  // Preflight completes — the run starts — it must be aborted immediately
+  s.pi.opts.busy = true;
+  bridge.onAgentStart();
+  assert.equal(s.pi.abortCalls, 1, "the run is aborted the moment it starts");
+  assert.deepEqual(s.pi.sentPrompts.map((p) => p.text), ["B"], "nothing new dispatched");
+});
+
+test("/stop during preflight releases startingRun — a second /stop inside the window is a clean 'Nothing to stop'", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(lastSend(s.out), "⏹️ Stopping…");
+  // startingRun was released — a second /stop inside the 2 s window is a no-op
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(lastSend(s.out), "Nothing to stop — session is idle.");
+  assert.equal(s.pi.abortCalls, 0, "the second /stop must not abort anything");
+});
+
+test("/stop during preflight fires onPreflightAbort — the mirror retires the early draft without a draftId", async () => {
+  const s = setup();
+  let fired = 0;
+  s.deps.onPreflightAbort = () => { fired++; };
+  const bridge = new SessionBridge(s.deps);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(fired, 1, "the hook fired — the early draft is cancelled without a draftId");
+});
+
+test("/stop on the native draft during preflight fires onDraftStopped AND onPreflightAbort — the mirror retires the draft both ways", async () => {
+  const s = setup();
+  let fired = 0;
+  s.deps.onPreflightAbort = () => { fired++; };
+  const retired: number[] = [];
+  s.deps.onDraftStopped = (id: number) => { retired.push(id); };
+  const bridge = new SessionBridge(s.deps);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  await bridge.dispatch({ kind: "stop", chatId: 7, draftId: 42 });
+  assert.deepEqual(retired, [42], "the native-draft stop retires the draft id");
+  assert.equal(fired, 1, "the early-draft cancel also fired");
+});
+
+test("abortOnStart expires with the preflight window — a later unrelated agent_start (a TUI prompt) is NOT aborted", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches as now");
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(s.pi.abortCalls, 0, "nothing aborted yet — preflight in flight, the run does not exist");
+  // B's preflight FAILED — no agent_start, no agent_settled will ever come.
+  // Wait past the 2 s preflight window.
+  await new Promise((r) => setTimeout(r, 2300));
+  await tick();
+  // A later, UNRELATED run (the user typed in the TUI) starts.
+  bridge.onAgentStart();
+  assert.equal(s.pi.abortCalls, 0, "the unrelated run is not aborted — abortOnStart expired with the preflight window");
+});
+
+test("a resource command after a preflight /stop is not aborted — runSessionCommand resets abortOnStart", async () => {
+  const pi = new FakePi({ commands: [{ name: "myskill", description: "test skill", source: "skill" }] });
+  const out = new FakeOut();
+  const deps = makeDeps(pi.build(), out);
+  deps.onPromptAccepted = () => {};
+  const bridge = new SessionBridge(deps);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  assert.equal(pi.sentPrompts.length, 1, "B dispatches as now");
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(pi.abortCalls, 0, "nothing aborted yet — preflight in flight");
+  // The user immediately runs a resource command (a skill) — it must run, not be aborted.
+  await bridge.dispatch({ kind: "cmdSend", chatId: 7, name: "myskill", args: "" });
+  await tick();
+  assert.equal(pi.runCommands.length, 1, "the command ran");
+  assert.equal(pi.runCommands[0]!.name, "myskill");
+  // The command's run starts — it is NOT the run the user asked to stop.
+  bridge.onAgentStart();
+  assert.equal(pi.abortCalls, 0, "the command's run is not aborted — runSessionCommand reset the flag before pi.runCommand");
+});
+
 test("the 2 s fallback timer releases the run-start gap (no agent_start, no agent_settled)", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);

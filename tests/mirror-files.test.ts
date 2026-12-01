@@ -397,6 +397,20 @@ test("m3 exclusion: an empty file is excluded with a ⚠️ line", async () => {
   assert.deepEqual(b[0]!.files!.map((f) => f.filename), ["ok.png"]);
 });
 
+test("m3: sendFileBatch carries maxFileBytes so the transport re-checks the cap per attempt", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0, maxFileBytes: 1024 });
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("ok.png"), "/proj/ok.png");
+  await driveToEnd(m, "ok");
+
+  const b = batchesCall(h);
+  assert.equal(b.length, 1);
+  assert.equal(b[0]!.opts?.maxFileBytes, 1024, "the mirror hands the configured cap to the transport");
+});
+
 test("m3 exclusion: a mid-stream FileAccessError drops the failed file; siblings still send", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
   const m = new Mirror(h.deps);

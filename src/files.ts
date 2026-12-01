@@ -43,7 +43,7 @@ export const GROUP_MAX_FILES = 10;
 export const GROUP_MAX_BYTES = 30 * 1024 * 1024;
 
 /** Human-readable byte size: `867 B`, `12.5 KB`, `60 MB`. */
-function formatBytes(n: number): string {
+export function formatBytes(n: number): string {
   if (n >= 1024 * 1024) {
     const mb = Math.round((n / (1024 * 1024)) * 10) / 10;
     return `${mb} MB`;

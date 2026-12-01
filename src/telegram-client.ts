@@ -5,6 +5,7 @@ import { ReadableStream } from "node:stream/web";
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import type { TgBlock } from "./rich-blocks.ts";
 import type { OutFile } from "./files.ts";
+import { formatBytes } from "./files.ts";
 
 /** A staged file that cannot be sent (missing/unreadable/empty/not a file). Carries path + filename for per-file exclusion. */
 export class FileAccessError extends Error {
@@ -51,11 +52,12 @@ export function encodeMultipartFilename(name: string): string {
   return `${fallback}; filename*=UTF-8''${rfc5987(name)}`;
 }
 
-/** RFC 5987 value-string percent-encoding — encodeURIComponent leaves only
- * attr-char chars unencoded (RFC 5987 §3: `!`, `#-+`, `-:`, `<->`, `]-~`,
- * `_`), which is exactly what filename* accepts. */
+/** RFC 5987 §3 value-string percent-encoding. encodeURIComponent leaves
+ * ', (, ), * unencoded — none of which are attr-char (§3: ALPHA/DIGIT plus
+ * !, #, $, &, +, -, ., ^, _, backtick, |, ~) — so they must be percent-encoded
+ * explicitly for strict filename* parsers. */
 function rfc5987(name: string): string {
-  return encodeURIComponent(name);
+  return encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 /**
@@ -64,6 +66,8 @@ function rfc5987(name: string): string {
  * `finally`). Used per attempt: the caller regenerates the stream each 429
  * retry. Every file is statSync'd + accessSync'd here (before any fetch) —
  * a failure throws `FileAccessError` immediately (no fetch call).
+ * `maxFileBytes` (when provided) is re-checked per attempt — a file that
+ * grew past the cap since preflight is excluded, not streamed.
  *
  * `contentLength` is computed from the exact pre-encoded Uint8Array headers
  * + the refreshed file stat size, so it always matches the body stream.
@@ -76,6 +80,7 @@ export function buildMultipartStream(
   files: OutFile[],
   fields: Record<string, string>,
   fieldNames: string[],
+  maxFileBytes?: number,
 ): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
   const boundary = `----pi-tg-${randomUUID()}`;
   const te = new TextEncoder();
@@ -98,6 +103,14 @@ export function buildMultipartStream(
       throw new FileAccessError(file.path, file.filename, "unreadable file");
     }
     if (stat.size === 0) throw new FileAccessError(file.path, file.filename, "empty file");
+    // Re-check the size cap per attempt (the file may have grown between the
+    // preflight and this attempt) — never stream oversized bytes.
+    if (maxFileBytes !== undefined && stat.size > maxFileBytes)
+      throw new FileAccessError(
+        file.path,
+        file.filename,
+        `exceeds Telegram limit (${formatBytes(stat.size)} > ${formatBytes(maxFileBytes)})`,
+      );
     const fieldName = fieldNames[i];
     if (fieldName === undefined) throw new Error(`missing field name for file #${i}`);
     const encoded = encodeMultipartFilename(file.filename);
@@ -669,22 +682,22 @@ export class TelegramClient {
    * A pre-flight or mid-stream FileAccessError propagates directly (mirror
    * catches it and excludes the file per-file).
    */
-  async sendDocument(chatId: number, file: OutFile, opts?: { disableNotification?: boolean }): Promise<TgSentMessage> {
+  async sendDocument(chatId: number, file: OutFile, opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<TgSentMessage> {
     const fields: Record<string, string> = { chat_id: String(chatId) };
     if (opts?.disableNotification) fields.disable_notification = "true";
-    const result = await this.callMultipartStream("sendDocument", () => buildMultipartStream([file], fields, ["document"]));
+    const result = await this.callMultipartStream("sendDocument", () => buildMultipartStream([file], fields, ["document"], opts?.maxFileBytes));
     return result as TgSentMessage;
   }
 
   /** Send 2..10 unmodified documents as a media group (streamed from disk). */
-  async sendMediaGroup(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<TgSentMessage[]> {
+  async sendMediaGroup(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<TgSentMessage[]> {
     const fields: Record<string, string> = {
       chat_id: String(chatId),
       media: JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
     };
     if (opts?.disableNotification) fields.disable_notification = "true";
     const result = await this.callMultipartStream("sendMediaGroup", () =>
-      buildMultipartStream(files, fields, files.map((_, i) => `f${i}`)),
+      buildMultipartStream(files, fields, files.map((_, i) => `f${i}`), opts?.maxFileBytes),
     );
     return result as TgSentMessage[];
   }

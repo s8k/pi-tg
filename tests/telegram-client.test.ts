@@ -720,6 +720,16 @@ test("encodeMultipartFilename: pure-ASCII names stay unchanged (no filename*)", 
   assert.equal(encodeMultipartFilename("a file (1).png"), 'filename="a file (1).png"');
 });
 
+test("encodeMultipartFilename: RFC 5987 — attr-char chars (', (, ), *) percent-encoded in filename*", () => {
+  const encoded = encodeMultipartFilename("éry (final)'.mp4*");
+  assert.equal(
+    encoded,
+    `filename="%C3%A9ry (final)'.mp4*"; filename*=UTF-8''%C3%A9ry%20%28final%29%27.mp4%2A`,
+    "parens / quote / asterisk percent-encoded in the filename* value; the WHATWG fallback keeps them raw (quoted-string safe)",
+  );
+});
+
+
 test("encodeMultipartFilename: control chars percent-encoded in the fallback", () => {
   const encoded = encodeMultipartFilename("a\u0007b\u001fc.png");
   assert.ok(/^[\x20-\x7e]*$/.test(encoded), "encoded header must be 100% ASCII");
@@ -771,6 +781,26 @@ test("sendChatAction: 200 → resolves without throwing", async () => {
   const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
   assert.equal(await c.sendChatAction(7, "upload_document"), true);
 });
+test("buildMultipartStream: re-checks maxFileBytes per attempt — overgrown file throws FileAccessError", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const p = join(dir, "grown.png");
+  writeFileSync(p, Buffer.alloc(64, 0x62));
+  const file = { path: p, filename: "grown.png", size: 64 };
+  // maxFileBytes below the staged size → the stream builder must refuse it
+  // immediately (like preflight does), instead of streaming the overgrown bytes.
+  assert.throws(
+    () => buildMultipartStream([file], { chat_id: "7" }, ["document"], 32),
+    (err: unknown) => {
+      assert.ok(err instanceof FileAccessError, "must be FileAccessError");
+      assert.match((err as FileAccessError).reason, /exceeds Telegram limit/);
+      assert.equal((err as FileAccessError).filename, "grown.png");
+      return true;
+    },
+  );
+  // within the limit → the stream builds
+  assert.ok(buildMultipartStream([file], { chat_id: "7" }, ["document"], 128));
+});
+
 test("buildMultipartStream: throws when a file has no field name (explicit fieldNames, never inferred)", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
   const p = join(dir, "x.png");

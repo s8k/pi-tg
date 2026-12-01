@@ -108,7 +108,7 @@ export interface FakeOutCall {
   blocks?: TgBlock[];
   files?: OutFile[];
   action?: "upload_document";
-  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean };
+  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean; maxFileBytes?: number };
   draftId?: number;
   canStop?: boolean;
   keepOnStop?: boolean;
@@ -160,7 +160,7 @@ export class FakeOut {
     this.calls.push({ kind: "sendDraft", chatId, blocks, text: blocksToPlainText(blocks), draftId, canStop, keepOnStop });
     return true;
   };
-  sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean }): Promise<number[]> => {
+  sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<number[]> => {
     const attempt = this.sendFileBatchAttempts++;
     const err = this.sendFileBatchFailScript ? this.sendFileBatchFailScript(attempt, batch) : this.sendFileBatchFailsWith;
     if (err) throw err;

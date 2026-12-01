@@ -219,6 +219,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // dispatched, before pi's agent_start.
       onPromptAccepted: () => safeCall(() => currentMirror?.onPromptAccepted()),
       onDraftStopped: (draftId: number) => safeCall(() => currentMirror?.onDraftStopped(draftId)),
+      onPreflightAbort: () => safeCall(() => currentMirror?.cancelEarlyDraft()),
       // The prompt queue (event-driven): isFinalizing() is polled by the bridge
       // (a prompt that arrives while m1→m2→m3 is in flight queues instead of
       // racing it); whenFinalized() resolves once the finalize has fully

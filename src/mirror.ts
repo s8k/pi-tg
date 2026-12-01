@@ -683,6 +683,39 @@ export class Mirror {
    * id) — the run is ending anyway (the bridge aborts it). A foreign id
    * (e.g. a stopped compact draft, 1_000_000 + seq) is a no-op.
    */
+  /**
+   * The bridge aborted the run while its preflight was still in flight (before
+   * pi's agent_start): the T6 early draft is over — nothing will start the run
+   * to take the draft over. Retire the live draft, stop its heartbeat, and
+   * resolve the pending settlement promise — the bridge's wrapWaitForIdle
+   * awaits it (stampAfterIdle), and nothing else would settle it: the run
+   * never started, so finalize() will never run and the promise would leak
+   * forever. Phase → "finalized" so the next run's onPromptAccepted()
+   * performs the full reset instead of early-returning on the stale "work"
+   * phase. Idempotent with onDraftStopped (the native stop button rotates the
+   * dead id; this only resets the run's state). No-op when there is no live
+   * run draft (an early draft that never spawned, or a live run that has
+   * started — the abort then goes through the run's own finalization).
+   */
+  cancelEarlyDraft(): void {
+    if (this.phase !== "work") return; // already finalized — nothing to cancel
+    this.stopHeartbeat();
+    this.draftId = 0;
+    // Settle the draft pipeline (same as pauseForDialog / the queued-message
+    // move): an update queued behind the throttle window (nextDraftAt) with
+    // the drain timer armed would otherwise flush AFTER the cancel —
+    // pump() filters only by runSeq, and the draft id is the retired one —
+    // reviving the dead draft (or counting a spurious failure + rotating
+    // stableDraftId if the id is already gone).
+    this.pending.clear();
+    if (this.drainTimer !== undefined) {
+      this.deps.clearTimer(this.drainTimer);
+      this.drainTimer = undefined;
+    }
+    this.markSettled();
+    this.phase = "finalized";
+  }
+
   onDraftStopped(stoppedId: number): void {
     if (stoppedId !== this.draftId && stoppedId !== this.stableDraftId) return; // not our stream (e.g. the compact lane)
     this.stableDraftId = this.newDraftId();
@@ -788,9 +821,7 @@ export class Mirror {
         // the continuation would be invisible in Telegram (no draft, no
         // final message) while the TUI shows it working (field report
         // 2026-10-12).
-        void this.rearmForQueuedContinuation().catch((err) =>
-          this.deps.notify?.(`queued-continuation re-arm failed: ${String(err)}`, "error"),
-        );
+        this.rearmForQueuedContinuation();
       }
       return;
     }
@@ -1195,6 +1226,10 @@ export class Mirror {
    * reported as ⚠️ lines — one per file, in order — and the notification
    * rule is exactly-one-ping: a warning is silent whenever anything already
    * notified, or whenever it is NOT the last warning.
+   *
+   * The per-batch size cap is re-checked per send attempt (buildMultipartStream
+   * throws FileAccessError for an overgrown file) — growth between batches or
+   * across 429 retries is never streamed.
    */
   private async deliverFiles(chatId: number, files: OutFile[]): Promise<void> {
     if (files.length === 0) return;
@@ -1211,7 +1246,7 @@ export class Mirror {
         for (;;) {
           if (current.length === 0) break;
           try {
-            await this.deps.out.sendFileBatch(chatId, current, { disableNotification });
+            await this.deps.out.sendFileBatch(chatId, current, { disableNotification, maxFileBytes: this.deps.cfg.maxFileBytes });
             if (!disableNotification) notified = true;
             break;
           } catch (err) {
@@ -1454,27 +1489,59 @@ export class Mirror {
 
   /**
    * Re-arm the mirror for a QUEUED continuation delivered to an already-
-   * finalized run (the user branch of onAssistantStart). Waits for the
-   * previous segment's settlement FIRST — its final messages must land
-   * BEFORE the continuation's draft: any message sent to the chat clears
-   * the ephemeral draft, and the chronology must stay (segment's final
-   * messages, then the continuation's draft below them). Then re-arms
-   * exactly like a new run (onAgentStart with phase "finalized": no retry
-   * carry-over — the previous segment is fully finalized; fresh log, fresh
-   * usage, fresh draft below the final messages). userMsgsSeen = 1: THIS
-   * delivered message is the new segment's own prompt (a LATER queued
+   * finalized run (the user branch of onAssistantStart). Synchronous — the
+   * continuation's messages can arrive immediately after the steer is
+   * delivered (inside the same agent run), while the previous segment's
+   * final messages are still in flight (the finalize's sends — m1/m2/m3 — are
+   * awaited via the finalize chain). Waiting for the previous settlement here
+   * would drop every continuation message that arrives meanwhile: the phase
+   * stays "finalized" until the settle resolves (m3's 30–50 MB upload can
+   * take tens of seconds) and the events are silently discarded. The pending
+   * finalize chain is already chained — the continuation's finalize joins it,
+   * so the segment's final messages still land BEFORE the continuation's
+   * draft/final messages (chronology is preserved by the finalize chain, not
+   * by the re-arm). The spinner spawn IS held until finalizingCount drains —
+   * ensureDraft returns false while a finalize is in flight, and the
+   * finalize-finally spawns it then — but when Segment 1 already settled the
+   * draft spawns immediately. Then
+   * re-arms exactly like a new run (onAgentStart with phase "finalized": no
+   * retry carry-over — the previous segment is fully finalized; fresh log,
+   * fresh usage, fresh draft below the final messages). userMsgsSeen = 1:
+   * THIS delivered message is the new segment's own prompt (a LATER queued
    * message in the continuation moves the draft, as usual). Skipped when
    * the stream already ended (agent_settled arrived while finalized — the
    * continuation's content is over; a re-arm would spawn a stray spinner
    * draft that heartbeats forever).
    */
-  private async rearmForQueuedContinuation(): Promise<void> {
+  private rearmForQueuedContinuation(): void {
     if (this.settledPromise === undefined) return; // no run has ever started — nothing to continue
-    await this.whenSettled(); // the previous segment's final messages land first
     if (this.phase !== "finalized") return; // a new run intervened meanwhile
     if (this.streamEndedWhileFinalized) return; // the whole stream is over — nothing left to mirror
-    this.onAgentStart();
+    this.runSeq++;
+    this.clearErrorSettle();
+    this.pending.clear();
+    this.tail = "";
+    this.endKind = undefined;
+    this.endError = undefined;
+    this.autoCompacting = false;
+    this.nextDraftAt = 0;
+    this.forceNext = false;
+    this.draftFailStreak = 0;
+    this.draftLastFailNotifyAt = 0;
     this.userMsgsSeen = 1;
+    this.streamEndedWhileFinalized = false;
+    this.stagedFiles = [];
+    this.log = [];
+    this.resetRunUsage();
+    this.settledPromise = new Promise<void>((resolve) => {
+      this.settledResolve = resolve;
+    });
+    this.phase = "work";
+    // The continuation's prefill spinner — held (ensureDraft returns false)
+    // while Segment 1's finalize is in flight, spawned immediately when it
+    // already settled. The finalize's finally spawns nothing again (the draft
+    // is live by then).
+    this.startRunDraft();
   }
 
   /** Request a single-draft update (latest wins; paced by the shared window). Re-spawns the run's draft when it was retired (dialog pause / queued-message move). */

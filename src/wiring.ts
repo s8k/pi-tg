@@ -59,9 +59,9 @@ export interface ClientLike {
   editRichMessage(chatId: number, messageId: number, rich: { blocks: TgBlock[] }, opts?: { replyMarkup?: unknown }): Promise<boolean>;
   sendRichMessageDraft(chatId: number, draftId: number, rich: { blocks: TgBlock[] }, canStop?: boolean, keepOnStop?: boolean): Promise<boolean>;
   /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
-  sendDocument?(chatId: number, file: OutFile, opts?: { disableNotification?: boolean }): Promise<{ message_id: number }>;
+  sendDocument?(chatId: number, file: OutFile, opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<{ message_id: number }>;
   /** Optional — present on the TelegramClient. Telegram requires 2..10 items per call. */
-  sendMediaGroup?(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean }): Promise<{ message_id: number }[]>;
+  sendMediaGroup?(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<{ message_id: number }[]>;
   /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
   sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
@@ -100,9 +100,11 @@ export function makeOut(client: ClientLike, state: TelegramState, persist: () =>
     async sendFileBatch(chatId, batch, opts) {
       if (batch.length === 0) return []; // degenerate — never a transport call
       if (!client.sendDocument || !client.sendMediaGroup) throw new Error("client does not support file uploads");
+      const fileOpts: { disableNotification: boolean; maxFileBytes?: number } = { disableNotification: opts?.disableNotification ?? false };
+      if (opts?.maxFileBytes !== undefined) fileOpts.maxFileBytes = opts.maxFileBytes;
       const sent = batch.length === 1
-        ? [await client.sendDocument(chatId, batch[0]!, { disableNotification: opts?.disableNotification ?? false })]
-        : await client.sendMediaGroup(chatId, batch, { disableNotification: opts?.disableNotification ?? false });
+        ? [await client.sendDocument(chatId, batch[0]!, fileOpts)]
+        : await client.sendMediaGroup(chatId, batch, fileOpts);
       const ids: number[] = [];
       for (const m of sent) ids.push(m.message_id);
       for (const id of ids) state.addSent(id);
