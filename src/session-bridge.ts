@@ -190,6 +190,20 @@ export interface BridgeDeps {
   onDraftStopped?: (draftId: number) => void;
   /** Dialog mirroring host (absent when mirrorDialogs is off or tests don't exercise it). */
   dialogs?: DialogsPort;
+  /**
+   * True while the previous run's finalize (m1→m2→m3) is in flight. When set,
+   * incoming prompts queue instead of racing the finalize — the T6 early
+   * draft is not raised until the run actually starts. Wired by index.ts to
+   * the current mirror; absent in tests that don't exercise it.
+   */
+  isFinalizing?: () => boolean;
+  /**
+   * Resolves after the in-flight finalize has fully delivered (m1→m2→m3).
+   * NEVER whenSettled() — onAgentStart() replaces that promise with the next
+   * run's settlement. Wired by index.ts to the current mirror; absent in tests
+   * that don't exercise it (the drain then proceeds normally).
+   */
+  whenFinalized?: () => Promise<void>;
 }
 
 export function timeAgo(ms: number, now = Date.now()): string {
@@ -323,6 +337,168 @@ export class SessionBridge {
 
   constructor(deps: BridgeDeps) {
     this.deps = deps;
+  }
+
+  // ── event-driven prompt queue ──
+  // A prompt arriving while the mirror is finalizing (or a run is starting)
+  // is queued, not dispatched — the finalize must deliver before the next run
+  // starts. The queue pushes synchronously (before any await) so a drain can
+  // never race an enqueue; the drain is single-flight and resolves solely via
+  // the run-start lifecycle/timers, never on a stale run's settlement.
+  private pendingPrompts: { chatId: number; text: string; images?: PiImageInput[] }[] = [];
+  private drainRunning = false;
+  /** True between pi.sendPrompt(..., "now") and onAgentStart / onAgentSettled / the 2 s preflight fallback. */
+  private startingRun = false;
+  /** Resolved by onAgentStart/onAgentSettled/dispose/the fallback timer — wakes a drain waiting for the run to start. */
+  private agentStartWaiters: (() => void)[] = [];
+  private startTimer: ReturnType<typeof setTimeout> | undefined;
+  private disposed = false;
+
+  /**
+   * Called by the NEW instance (index.ts, before polling) so a stale bridge
+   * never dispatches: cancels the queue, the fallback timer and any pending
+   * drain (the drain re-checks disposed at each step).
+   */
+  dispose(): void {
+    this.disposed = true;
+    this.pendingPrompts = [];
+    this.clearStartingRunTimer();
+    this.startingRun = false;
+    const waiters = this.agentStartWaiters;
+    this.agentStartWaiters = [];
+    for (const w of waiters) w();
+  }
+
+  /**
+   * The run started (index.ts, agent_start): unblocks the drain — the run now
+   * owns the queue. Also fires from onAgentSettled (a preflight failure before
+   * agent_start must not leave a drain hanging).
+   */
+  onAgentStart(): void {
+    this.releaseStartingRun();
+  }
+
+  onAgentSettled(): void {
+    this.releaseStartingRun();
+  }
+
+  private releaseStartingRun(): void {
+    this.startingRun = false;
+    this.clearStartingRunTimer();
+    const waiters = this.agentStartWaiters;
+    this.agentStartWaiters = [];
+    for (const w of waiters) w();
+  }
+
+  private clearStartingRunTimer(): void {
+    if (this.startTimer !== undefined) {
+      clearTimeout(this.startTimer);
+      this.startTimer = undefined;
+    }
+  }
+
+  /**
+   * Arm the "a run is starting" gap: the run may not start (preflight failure)
+   * — after 2 s the gap is released so the queue can proceed with the next
+   * prompt. Unref'd so it never holds the process open.
+   */
+  private markStartingRun(): void {
+    this.startingRun = true;
+    this.clearStartingRunTimer();
+    const t = setTimeout(() => {
+      this.startingRun = false;
+      this.clearStartingRunTimer();
+      const waiters = this.agentStartWaiters;
+      this.agentStartWaiters = [];
+      for (const w of waiters) w();
+    }, 2000);
+    t.unref?.();
+    this.startTimer = t;
+  }
+
+  private waitForRunStart(): Promise<void> {
+    // Always queue a waiter — the race with whenFinalized() in the drain
+    // must actually wait for a run to start (agent_start/settle/dispose/the
+    // fallback timer); a fast-resolve here would spin the drain forever.
+    return new Promise<void>((resolve) => this.agentStartWaiters.push(resolve));
+  }
+
+  /**
+   * The shared dispatch rule: busy → steer now; finalizing/starting/queued →
+   * queue (sync push + drain kick, then the queued ack); idle & ready → start
+   * the run with "now". The queued branch deliberately does NOT call
+   * onPromptAccepted — the T6 early draft belongs to the run that actually
+   * starts (the mirror spawns it from the real agent_start).
+   */
+  private async submitOrQueuePrompt(chatId: number, text: string, images?: PiImageInput[]): Promise<void> {
+    const { pi, out } = this.deps;
+    // 1. Pi is already busy, no run is starting, no earlier prompts queued.
+    if (!pi.isIdle() && !this.startingRun && this.pendingPrompts.length === 0) {
+      this.deps.onPromptAccepted?.();
+      pi.sendPrompt(text, "steer", images);
+      await out.send(chatId, "⚡️ Message queued");
+      return;
+    }
+    // 2. Finalize in flight (even mid-m1/m2/m3), a run is starting, or earlier
+    // prompts are queued → queue (push + drain kick BEFORE any await).
+    if ((pi.isIdle() && this.deps.isFinalizing?.()) || this.startingRun || this.pendingPrompts.length > 0) {
+      this.pendingPrompts.push({ chatId, text, ...(images ? { images } : {}) });
+      this.kickDrain();
+      await out.send(chatId, "⚡️ Message queued");
+      return;
+    }
+    // 3. Idle & ready — dispatch immediately.
+    this.markStartingRun();
+    this.deps.onPromptAccepted?.();
+    pi.sendPrompt(text, "now", images);
+  }
+
+  /** Single-flight drain (fire and forget). */
+  private kickDrain(): void {
+    if (this.drainRunning || this.disposed) return;
+    this.drainRunning = true;
+    void this.drain().catch(() => {});
+  }
+
+  private async drain(): Promise<void> {
+    try {
+      for (;;) {
+        if (this.disposed || this.pendingPrompts.length === 0) return;
+        // 1. A run is starting — the queue holds until agent_start fires.
+        if (this.startingRun) {
+          await this.waitForRunStart();
+          if (this.disposed) return;
+          continue;
+        }
+        // 2. A run is in flight (concurrent TUI prompt) — steer everything
+        // queued into it (checked BEFORE isFinalizing so a TUI run steers
+        // immediately instead of waiting for m3).
+        if (!this.deps.pi.isIdle()) {
+          const queued = this.pendingPrompts.splice(0);
+          for (const p of queued) this.deps.pi.sendPrompt(p.text, "steer", p.images);
+          continue;
+        }
+        // 3. Finalize in flight (pi is idle) — wait for the delivery, with
+        // a concurrent TUI onAgentStart racing in as the winner.
+        if (this.deps.isFinalizing?.()) {
+          await Promise.race([
+            this.deps.whenFinalized?.() ?? Promise.resolve(),
+            this.waitForRunStart(),
+          ]);
+          if (this.disposed) return;
+          continue;
+        }
+        // 4. Idle & ready — dispatch the first one with "now"; hold the rest
+        // until the run starts, then steer them (checked in order).
+        const first = this.pendingPrompts.shift()!;
+        this.markStartingRun();
+        this.deps.onPromptAccepted?.();
+        this.deps.pi.sendPrompt(first.text, "now", first.images);
+        if (this.pendingPrompts.length > 0) await this.waitForRunStart();
+      }
+    } finally {
+      this.drainRunning = false;
+    }
   }
 
   /**
@@ -659,13 +835,7 @@ export class SessionBridge {
             void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
           return;
         }
-        // T6 early draft: the spinner goes out as soon as the prompt is
-        // accepted — BEFORE the busy check (a broken ctx must not keep the
-        // draft from going out) and before agent_start.
-        this.deps.onPromptAccepted?.();
-        const busy = !pi.isIdle();
-        pi.sendPrompt(action.text, busy ? "steer" : "now");
-        if (busy) await out.send(action.chatId, "⚡️ Message queued");
+        await this.submitOrQueuePrompt(action.chatId, action.text);
         return;
       }
       case "photoPrompt": {
@@ -693,17 +863,12 @@ export class SessionBridge {
           await out.send(action.chatId, `⚠️ Photo download failed: ${escapeHtml(msg)}`);
           return; // NO onPromptAccepted / no spinner / no prompt — nothing may be raised
         }
-        // T6 early draft: the spinner goes out as soon as the photo is accepted —
-        // BEFORE the busy check (a broken ctx must not keep the draft from going out).
-        this.deps.onPromptAccepted?.();
-        const busy = !pi.isIdle();
         const text = action.caption
           ? `${action.caption}\n\n[Attached image: ${dl.path}]`
           : `[Attached image: ${dl.path}]`;
-        pi.sendPrompt(text, busy ? "steer" : "now", [
+        await this.submitOrQueuePrompt(action.chatId, text, [
           { type: "image", data: dl.base64, mimeType: dl.mimeType },
         ]);
-        if (busy) await out.send(action.chatId, "⚡️ Message queued");
         return;
       }
       case "status":
@@ -725,6 +890,11 @@ export class SessionBridge {
               .sendDraft(compacting.chatId, compacting.draftId, mdToBlocks("⏹️ Stopping…"), false /* the draft is about to be stamped (finishCompact) */)
               .catch(() => {});
           return; // the final "⚠️ Compaction cancelled" comes via finishCompact
+        }
+        if (pi.isIdle() && this.pendingPrompts.length > 0) {
+          this.pendingPrompts = [];
+          await out.send(action.chatId, "⏹️ Cleared queued message(s).");
+          return;
         }
         if (pi.isIdle()) await out.send(action.chatId, "Nothing to stop — session is idle.");
         else {

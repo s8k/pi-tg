@@ -219,6 +219,13 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // dispatched, before pi's agent_start.
       onPromptAccepted: () => safeCall(() => currentMirror?.onPromptAccepted()),
       onDraftStopped: (draftId: number) => safeCall(() => currentMirror?.onDraftStopped(draftId)),
+      // The prompt queue (event-driven): isFinalizing() is polled by the bridge
+      // (a prompt that arrives while m1→m2→m3 is in flight queues instead of
+      // racing it); whenFinalized() resolves once the finalize has fully
+      // delivered — NEVER whenSettled(), which onAgentStart() would replace
+      // with the next run's settlement promise.
+      isFinalizing: () => currentMirror?.isFinalizing() ?? false,
+      whenFinalized: () => currentMirror?.whenFinalized() ?? Promise.resolve(),
       // Inbound photos: resolve the file_id to a path, download the bytes, and
       // persist the file (mode 0600) — the bridge turns the path/mimeType/base64
       // into the literal caption text + the image part.
@@ -229,6 +236,9 @@ export default function piTelegram(pi: ExtensionAPI): void {
         return saveInboundPhoto(getTempDir(), chatId, messageId, bytes);
       },
     };
+    // A stale bridge must never dispatch — dispose it before the new instance
+    // replaces it (cancels its queue, its fallback timer and any pending drain).
+    bridge?.dispose();
     bridge = new SessionBridge(deps);
     if (!token) {
       ui("pi-tg: no bot token — run /tg:config <bot_token>", "warning");
@@ -768,11 +778,13 @@ export default function piTelegram(pi: ExtensionAPI): void {
     stopping = true;
     pollAbort?.abort(); // end the in-flight long poll at once (no 50 s wait)
     dialogs?.cancelAll(); // stamp + release any pending dialogs (their TUI twins die with the runner)
+    bridge?.dispose(); // cancel any queued prompts + the pending drain — polling is over
   });
 
   // ── mirror events ──
 
   pi.on("agent_start", () => {
+    safeCall(() => bridge?.onAgentStart());
     safeCall(() => currentMirror?.onAgentStart());
   });
   pi.on("agent_end", (event) => {
@@ -784,6 +796,9 @@ export default function piTelegram(pi: ExtensionAPI): void {
     // right after this and carries the log over; the mirror's grace timer
     // persists an error log only if no continuation arrives.
     safe(currentMirror?.onAgentSettled());
+    // A settlement before the run actually started (preflight failure) must
+    // not leave the bridge's queue hanging — release its starting-run gap.
+    safeCall(() => bridge?.onAgentSettled());
   });
   pi.on("message_start", (event) => {
     safeCall(() => currentMirror?.onAssistantStart(event.message as unknown as MirrorMessage));

@@ -1388,10 +1388,12 @@ async function drainBody(body: ReadableStream<Uint8Array>): Promise<Uint8Array> 
 function scriptedWire(calls: { method: string; body: unknown; markdown: string; id?: number; bodyBytes?: Uint8Array }[]): {
   resolveLongPoll: (updates: unknown[]) => void;
   getUpdatesCount: () => number;
+  holdSendDocument: (gate: Promise<void>) => void;
 } {
   let batch = 0;
   let nextId = 9000;
   let resolveLongPoll: (updates: unknown[]) => void = () => {};
+  let holdSendDocumentGate: Promise<void> | undefined;
   globalThis.fetch = (async (url: string, init?: RequestInit): Promise<Response> => {
     const u = String(url);
     const method = u.split("/").pop() ?? "";
@@ -1434,13 +1436,21 @@ function scriptedWire(calls: { method: string; body: unknown; markdown: string; 
         resolveLongPoll = (updates: unknown[]) => resolve(new Response(JSON.stringify({ ok: true, result: updates }), { status: 200 }));
       });
     }
+    if (method === "sendDocument" && holdSendDocumentGate) {
+      // Hold the response open so a test can drive a queued prompt while m3 is in flight.
+      await holdSendDocumentGate;
+    }
     if (method === "sendMessage" || method === "sendRichMessage" || method === "sendDocument") {
       call.id = ++nextId;
       return new Response(JSON.stringify({ ok: true, result: { message_id: call.id } }), { status: 200 });
     }
     return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
   }) as typeof fetch;
-  return { resolveLongPoll: (updates) => resolveLongPoll(updates), getUpdatesCount: () => batch };
+  return {
+    resolveLongPoll: (updates) => resolveLongPoll(updates),
+    getUpdatesCount: () => batch,
+    holdSendDocument: (gate) => { holdSendDocumentGate = gate; },
+  };
 }
 test("smoke: pi_tg_send_file visibility tracks paired && level !== mute", async (t) => {
   const realFetch = globalThis.fetch;
@@ -1607,3 +1617,77 @@ test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped 
     return (persisted.sentMessageIds ?? []).includes(m3.id!);
   }, "m3's message_id persisted");
 });
+
+test("smoke: a Telegram prompt sent while m3 is in flight queues, then dispatches + spawns the new run's draft", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const fileDir = mkdtempSync(join(tmpdir(), "pi-tg-smoke-queue-"));
+  const filePath = join(fileDir, "shot.png");
+  writeFileSync(filePath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const calls: { method: string; body: Record<string, unknown>; markdown: string; id?: number; bodyBytes?: Uint8Array }[] = [];
+  const wire = scriptedWire(calls);
+  let releaseSendDocument!: () => void;
+  wire.holdSendDocument(new Promise<void>((res) => { releaseSendDocument = res; }));
+  handlers.get("session_start")!({}, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 2, "owner chat learned");
+
+  // drive an agent run — the mirror is in the work phase
+  handlers.get("agent_start")!();
+  await waitFor(() => calls.some((c) => c.method === "sendRichMessageDraft"), "draft spawn");
+
+  // stage a file via the tool so m3 has something to send
+  const tool = registeredTools.find((t) => t.name === "pi_tg_send_file")!;
+  await tool.execute("call-1", { paths: [filePath] }, undefined, undefined, fakeCtx);
+
+  // finish the run — finalize starts (m1→m2→m3) and m3's sendDocument is held
+  handlers.get("message_start")!({ message: { role: "assistant", content: [] } });
+  handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "The answer is 42." }], stopReason: "stop" } });
+  await waitFor(() => calls.some((c) => c.method === "sendDocument"), "m3 sendDocument on the wire (held)");
+  assert.ok(
+    calls.some((c) => c.method === "sendChatAction" && String(c.body.action ?? "") === "upload_document"),
+    "m3 fired sendChatAction(upload_document) at t=0",
+  );
+  // baseline: the completed-state draft send (step 1) has landed; m3 is held.
+  const draftsAtPrompt = calls.filter((c) => c.method === "sendRichMessageDraft").length;
+  const sentBefore = [...sentMessages];
+
+  // a Telegram prompt arrives while m3 is STILL in flight — it must queue, not dispatch
+  wire.resolveLongPoll([
+    {
+      update_id: 2,
+      message: { message_id: 2, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hello again" },
+    },
+  ]);
+  await waitFor(
+    () => calls.some((c) => c.method === "sendMessage" && String(c.body.text ?? "").includes("⚡️ Message queued")),
+    "the queued ack goes out",
+  );
+  assert.deepEqual(sentMessages, sentBefore, "the prompt is NOT dispatched while m3 is in flight");
+  assert.equal(
+    calls.filter((c) => c.method === "sendRichMessageDraft").length,
+    draftsAtPrompt,
+    "no new draft spawns while m3 is in flight",
+  );
+
+  // m3 finishes → the drain dispatches the queued prompt ("now") and the new
+  // run's draft spawns — strictly after finalize completed
+  releaseSendDocument();
+  // The dispatch must happen when the finalize resolves (ms), NOT after the
+  // 2 s pre-agent_start fallback — without the isFinalizing/whenFinalized
+  // wiring the prompt only escapes via that 2 s timer, which this 1 s window
+  // rejects.
+  await waitFor(() => sentMessages.includes("hello again"), "the queued prompt dispatches after m3", 1000);
+  await waitFor(
+    () => calls.filter((c) => c.method === "sendRichMessageDraft").length > draftsAtPrompt,
+    "a new run's draft spawns after dispatch",
+    1000,
+  );
+});
+
