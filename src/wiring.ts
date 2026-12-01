@@ -181,9 +181,13 @@ export function makeTelegramPi(deps: TelegramPiDeps): TelegramPi {
     },
     isIdle: () => ctx()?.isIdle() ?? true,
     abort: () => requireCtx().abort(),
-    sendPrompt(text, deliverAs, images) {
-      // Images: the caption-as-prompt path must be literal (never expanded as
-      // a command/template) — expandPromptTemplates: false with images.
+    sendPrompt(text, deliverAs, opts) {
+      // Literal prompts: expandPromptTemplates: false when the caller asks
+      // for it (captions / attachment-line prompts may start with `/`) or
+      // when image parts ride along (the caption-as-prompt path). Omitted →
+      // templates expand (plain text prompts).
+      const images = opts?.images;
+      const expand = opts?.expandPromptTemplates === false || (images?.length ?? 0) > 0 ? false : true;
       if (images && images.length > 0) {
         deps.pi.sendUserMessage(
           [{ type: "text", text }, ...images],
@@ -196,8 +200,8 @@ export function makeTelegramPi(deps: TelegramPiDeps): TelegramPi {
       deps.pi.sendUserMessage(
         text,
         deliverAs === "steer"
-          ? { deliverAs: "steer", expandPromptTemplates: true }
-          : { expandPromptTemplates: true }
+          ? { deliverAs: "steer", expandPromptTemplates: expand }
+          : { expandPromptTemplates: expand }
       );
     },
     /**

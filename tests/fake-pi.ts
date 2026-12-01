@@ -23,7 +23,7 @@ export interface FakePiOptions {
 
 export class FakePi {
   readonly opts: FakePiOptions;
-  readonly sentPrompts: { text: string; deliverAs: "now" | "steer"; images?: PiImageInput[] }[] = [];
+  readonly sentPrompts: { text: string; deliverAs: "now" | "steer"; images?: PiImageInput[]; expandPromptTemplates?: boolean }[] = [];
   abortCalls = 0;
   newSessionCalls = 0;
   switchSessions: string[] = [];
@@ -56,7 +56,13 @@ export class FakePi {
         self.abortCalls++;
         self.opts.busy = false;
       },
-      sendPrompt: (text, deliverAs, images) => self.sentPrompts.push(images ? { text, deliverAs, images } : { text, deliverAs }),
+      sendPrompt: (text, deliverAs, opts) =>
+        self.sentPrompts.push({
+          text,
+          deliverAs,
+          ...(opts?.images && opts.images.length > 0 ? { images: opts.images } : {}),
+          ...(opts?.expandPromptTemplates !== undefined ? { expandPromptTemplates: opts.expandPromptTemplates } : {}),
+        }),
       newSession: () => self.newSessionCalls++,
       switchSession: (path) => self.switchSessions.push(path),
       waitForIdle: async () => {

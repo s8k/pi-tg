@@ -420,9 +420,9 @@ test("sync sendPrompt throw in the drain: the failure is reported and the remain
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
   const original = s.deps.pi.sendPrompt;
-  s.deps.pi.sendPrompt = (text, deliverAs, images) => {
+  s.deps.pi.sendPrompt = (text, deliverAs, opts) => {
     if (text === "B") throw new Error("stale context");
-    return original(text, deliverAs, images);
+    return original(text, deliverAs, opts);
   };
   s.releaseFinalize();
   await tick(); await tick(); await tick(); await tick();
@@ -457,4 +457,26 @@ test("compaction in flight in the drain: queued prompts are rejected with the B6
     s.out.calls.some((c) => c.kind === "send" && /Compaction already in progress/.test(c.text ?? "")),
     "the B6 notice goes out",
   );
+});
+
+test("queued mediaBatchPrompt (finalizing): after finalize, dispatched literally with images undefined (Review Focus #4)", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  s.deps.downloadAttachment = async (item) => ({ path: `/tmp/${item.filename ?? "f"}`, isImage: false });
+  s.startFinalize();
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [{ messageId: 1, fileId: "f1", mediaKind: "document", filename: "Q1.xlsx" }],
+    caption: "/status check",
+  });
+  assert.equal(s.pi.sentPrompts.length, 0, "queued while finalizing — not dispatched into a broken run");
+  s.releaseFinalize();
+  await tick(); await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1, "dispatches after finalize resolves");
+  const p = s.pi.sentPrompts[0]!;
+  assert.equal(p.text, "/status check\n\n[Attached file: /tmp/Q1.xlsx]");
+  assert.equal(p.deliverAs, "now");
+  assert.equal(p.images, undefined, "non-image batch → no image parts");
+  assert.equal(p.expandPromptTemplates, false, "literal — never template-expanded");
 });

@@ -1,5 +1,6 @@
 import type { TgUpdate } from "./telegram-client.ts";
 import { blocksToPlainText } from "./rich-blocks.ts";
+import type { InboundMediaItem } from "./inbound-media.ts";
 
 /** Compact callback_data builders — every value ≤ 64 bytes (Telegram limit). */
 export const CB = {
@@ -42,6 +43,10 @@ export type TgAction =
   | { kind: "clear"; chatId: number; doIt: boolean; nonce?: string }
   | { kind: "prompt"; chatId: number; text: string }
   | { kind: "photoPrompt"; chatId: number; messageId: number; fileId: string; caption?: string }
+  /** One inbound media attachment (any kind) — routed to the media collector, never command-parsed. */
+  | { kind: "mediaPrompt"; chatId: number; item: InboundMediaItem }
+  /** A coalesced multi-file batch (from InboundMediaCollector) → one literal prompt. */
+  | { kind: "mediaBatchPrompt"; chatId: number; items: InboundMediaItem[]; caption?: string }
   | { kind: "dialogAnswer"; chatId: number; dialogId: number; index: number }
   | { kind: "dialogCancel"; chatId: number; dialogId: number }
   | { kind: "dialogText"; chatId: number; replyToMessageId: number; text: string }

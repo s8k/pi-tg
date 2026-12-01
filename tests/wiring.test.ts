@@ -918,12 +918,49 @@ test("makeTelegramPi: sendPrompt with images → content array + expandPromptTem
     getCommands: () => [],
   };
   const t = makeTelegramPi({ pi, getCmdCtx: () => makeFakeCtx(), getSessionCtx: () => undefined, listSessions: async () => [] });
-  t.sendPrompt("hi", "now", [{ type: "image", data: "abc", mimeType: "image/jpeg" }]);
+  t.sendPrompt("hi", "now", { images: [{ type: "image", data: "abc", mimeType: "image/jpeg" }] });
   assert.deepEqual(sent[0].content, [
     { type: "text", text: "hi" },
     { type: "image", data: "abc", mimeType: "image/jpeg" },
   ]);
   assert.deepEqual(sent[0].opts, { expandPromptTemplates: false });
-  t.sendPrompt("hi", "steer", [{ type: "image", data: "abc", mimeType: "image/jpeg" }]);
+  t.sendPrompt("hi", "steer", { images: [{ type: "image", data: "abc", mimeType: "image/jpeg" }] });
   assert.deepEqual(sent[1].opts, { deliverAs: "steer", expandPromptTemplates: false });
+});
+
+test("makeTelegramPi: sendPrompt with expandPromptTemplates: false and no images → literal text prompt (Review Focus #4)", () => {
+  const sent: { content: unknown; opts?: unknown }[] = [];
+  const pi: PiLike = {
+    sendUserMessage: (content, opts) => { sent.push({ content, opts }); },
+    setSessionName: () => {},
+    getSessionName: () => undefined,
+    setModel: async () => true,
+    setThinkingLevel: () => {},
+    getCommands: () => [],
+  };
+  const t = makeTelegramPi({ pi, getCmdCtx: () => makeFakeCtx(), getSessionCtx: () => undefined, listSessions: async () => [] });
+  t.sendPrompt("/status check", "now", { expandPromptTemplates: false });
+  assert.equal(sent[0].content, "/status check", "the text is sent as-is (no content array without images)");
+  assert.deepEqual(sent[0].opts, { expandPromptTemplates: false }, "literal — never template/command-expanded");
+  t.sendPrompt("/status check", "steer", { expandPromptTemplates: false });
+  assert.deepEqual(sent[1].opts, { deliverAs: "steer", expandPromptTemplates: false });
+});
+
+test("makeTelegramPi: sendPrompt with images + expandPromptTemplates: false (steer) → content array, steer, literal", () => {
+  const sent: { content: unknown; opts?: unknown }[] = [];
+  const pi: PiLike = {
+    sendUserMessage: (content, opts) => { sent.push({ content, opts }); },
+    setSessionName: () => {},
+    getSessionName: () => undefined,
+    setModel: async () => true,
+    setThinkingLevel: () => {},
+    getCommands: () => [],
+  };
+  const t = makeTelegramPi({ pi, getCmdCtx: () => makeFakeCtx(), getSessionCtx: () => undefined, listSessions: async () => [] });
+  t.sendPrompt("check these", "steer", { images: [{ type: "image", data: "abc", mimeType: "image/png" }], expandPromptTemplates: false });
+  assert.deepEqual(sent[0].content, [
+    { type: "text", text: "check these" },
+    { type: "image", data: "abc", mimeType: "image/png" },
+  ]);
+  assert.deepEqual(sent[0].opts, { deliverAs: "steer", expandPromptTemplates: false });
 });

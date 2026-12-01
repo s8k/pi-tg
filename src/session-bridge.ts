@@ -15,7 +15,8 @@ import { mergeCommands, dispatchFor, actionForDecision, PICKER_BUTTON } from "./
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import type { OutFile } from "./files.ts";
+import type { OutFile, SavedAttachment } from "./files.ts";
+import type { InboundMediaItem } from "./inbound-media.ts";
 
 /** An image part of a user prompt (text + images sent together to Pi). */
 export interface PiImageInput {
@@ -68,7 +69,14 @@ export interface TelegramPi {
   cwd: string;
   isIdle(): boolean;
   abort(): void;
-  sendPrompt(text: string, deliverAs: "now" | "steer", images?: PiImageInput[]): void;
+  /**
+   * Send a user prompt to pi. `opts.images` rides along as image parts
+   * (content array); `opts.expandPromptTemplates: false` forces a LITERAL
+   * prompt (never expanded as a command/template) — required for captions
+   * and attachment-line prompts, which may start with `/`. Omitted →
+   * templates expand (plain text prompts).
+   */
+  sendPrompt(text: string, deliverAs: "now" | "steer", opts?: { images?: PiImageInput[]; expandPromptTemplates?: boolean }): void;
   newSession(): void; // triggers instance replacement
   switchSession(path: string): void; // triggers instance replacement
   waitForIdle(): Promise<void>;
@@ -183,6 +191,13 @@ export interface BridgeDeps {
    * Optional — a photo with no downloader reports a ⚠️ message instead.
    */
   downloadPhoto?(fileId: string, chatId: number, messageId: number): Promise<{ path: string; mimeType: string; base64: string }>;
+  /**
+   * Inbound media download (ANY kind): pre-checks the 20 MB getFile cap,
+   * resolves the file_id via getFile + downloadFile, and persists the bytes
+   * (src/files.ts saveInboundAttachment). index.ts wires it to the Telegram
+   * client. Optional — a batch with no downloader reports a ⚠️ message.
+   */
+  downloadAttachment?(item: InboundMediaItem, chatId: number): Promise<SavedAttachment>;
   /**
    * The user pressed the native Stop on the RUN'S draft (stopped_message_
    * generation's draft_id): the mirror arms its can_stop=false reset packet
@@ -357,7 +372,7 @@ export class SessionBridge {
   // starts. The queue pushes synchronously (before any await) so a drain can
   // never race an enqueue; the drain is single-flight and resolves solely via
   // the run-start lifecycle/timers, never on a stale run's settlement.
-  private pendingPrompts: { chatId: number; text: string; images?: PiImageInput[] }[] = [];
+  private pendingPrompts: { chatId: number; text: string; images?: PiImageInput[]; expandPromptTemplates?: boolean }[] = [];
   private drainRunning = false;
   /** True between pi.sendPrompt(..., "now") and onAgentStart / onAgentSettled / the 2 s preflight fallback. */
   private startingRun = false;
@@ -516,19 +531,27 @@ export class SessionBridge {
    * onPromptAccepted — the T6 early draft belongs to the run that actually
    * starts (the mirror spawns it from the real agent_start).
    */
-  private async submitOrQueuePrompt(chatId: number, text: string, images?: PiImageInput[]): Promise<void> {
+  private async submitOrQueuePrompt(
+    chatId: number,
+    text: string,
+    opts?: { images?: PiImageInput[]; expandPromptTemplates?: boolean },
+  ): Promise<void> {
     const { pi, out } = this.deps;
+    const withOpts = (): { images?: PiImageInput[]; expandPromptTemplates?: boolean } => ({
+      ...(opts?.images ? { images: opts.images } : {}),
+      ...(opts?.expandPromptTemplates !== undefined ? { expandPromptTemplates: opts.expandPromptTemplates } : {}),
+    });
     // 1. Pi is already busy, no run is starting, no earlier prompts queued.
     if (!pi.isIdle() && !this.startingRun && this.pendingPrompts.length === 0) {
       this.deps.onPromptAccepted?.();
-      pi.sendPrompt(text, "steer", images);
+      pi.sendPrompt(text, "steer", withOpts());
       await out.send(chatId, "⚡️ Message queued");
       return;
     }
     // 2. Finalize in flight (even mid-m1/m2/m3), a run is starting, or earlier
     // prompts are queued → queue (push + drain kick BEFORE any await).
     if ((pi.isIdle() && this.deps.isFinalizing?.()) || this.startingRun || this.pendingPrompts.length > 0) {
-      this.pendingPrompts.push({ chatId, text, ...(images ? { images } : {}) });
+      this.pendingPrompts.push({ chatId, text, ...(opts?.images ? { images: opts.images } : {}), ...(opts?.expandPromptTemplates !== undefined ? { expandPromptTemplates: opts.expandPromptTemplates } : {}) });
       this.kickDrain();
       await out.send(chatId, "⚡️ Message queued");
       return;
@@ -536,7 +559,7 @@ export class SessionBridge {
     // 3. Idle & ready — dispatch immediately.
     this.markStartingRun();
     this.deps.onPromptAccepted?.();
-    pi.sendPrompt(text, "now", images);
+    pi.sendPrompt(text, "now", withOpts());
   }
 
   /** Single-flight drain (fire and forget). */
@@ -566,7 +589,11 @@ export class SessionBridge {
         // immediately instead of waiting for m3).
         if (!this.deps.pi.isIdle()) {
           const queued = this.pendingPrompts.splice(0);
-          for (const p of queued) this.deps.pi.sendPrompt(p.text, "steer", p.images);
+          for (const p of queued)
+            this.deps.pi.sendPrompt(p.text, "steer", {
+              ...(p.images ? { images: p.images } : {}),
+              ...(p.expandPromptTemplates !== undefined ? { expandPromptTemplates: p.expandPromptTemplates } : {}),
+            });
           continue;
         }
         // 3. Finalize in flight (pi is idle) — wait for the delivery, with
@@ -604,7 +631,10 @@ export class SessionBridge {
         this.markStartingRun();
         this.deps.onPromptAccepted?.();
         try {
-          this.deps.pi.sendPrompt(first.text, "now", first.images);
+          this.deps.pi.sendPrompt(first.text, "now", {
+            ...(first.images ? { images: first.images } : {}),
+            ...(first.expandPromptTemplates !== undefined ? { expandPromptTemplates: first.expandPromptTemplates } : {}),
+          });
         } catch (err) {
           // The prompt did not start (pi rejected it synchronously — stale
           // context, invalid delivery). Release the run-start gap so the
@@ -991,9 +1021,60 @@ export class SessionBridge {
         const text = action.caption
           ? `${action.caption}\n\n[Attached image: ${dl.path}]`
           : `[Attached image: ${dl.path}]`;
-        await this.submitOrQueuePrompt(action.chatId, text, [
-          { type: "image", data: dl.base64, mimeType: dl.mimeType },
-        ]);
+        // LITERAL: the caption may start with `/` — never expand as a command/template.
+        await this.submitOrQueuePrompt(action.chatId, text, {
+          images: [{ type: "image", data: dl.base64, mimeType: dl.mimeType }],
+          expandPromptTemplates: false,
+        });
+        return;
+      }
+      case "mediaBatchPrompt": {
+        // B6: identical gate to the text path — never download or prompt
+        // while a MANUAL compaction is in flight.
+        if (this.compactState) {
+          await out.send(
+            action.chatId,
+            "🗜 Compaction already in progress — resend your prompt after it finishes"
+          );
+          const c = this.compactState;
+          if (c && c.draftId !== 0)
+            void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+          return;
+        }
+        if (!this.deps.downloadAttachment) {
+          await out.send(action.chatId, "⚠️ File handling unavailable — no downloader is wired.");
+          return;
+        }
+        // Download each file in arrival order with PER-FILE failure isolation:
+        // one oversized/broken file gets a ⚠️ warning and never sinks the
+        // rest of the batch. Warnings are plain text (parseMode: null) — the
+        // message carries file names / error text that must not be HTML-parsed.
+        const saved: { att: SavedAttachment }[] = [];
+        for (const item of action.items) {
+          try {
+            const att = await this.deps.downloadAttachment(item, action.chatId);
+            saved.push({ att });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const label = item.filename ?? item.mediaKind;
+            await out.send(action.chatId, `⚠️ ${label}: ${msg}`, { parseMode: null }).catch(() => {});
+          }
+        }
+        if (saved.length === 0) return; // everything failed — no prompt, no spinner
+        // Attachment lines in arrival order; only magic-byte-verified raster
+        // images (isImage) become inline image parts — everything else is a
+        // path the agent reads with its file tools.
+        const lines = saved.map(({ att }) => `[Attached ${att.isImage ? "image" : "file"}: ${att.path}]`);
+        const images: PiImageInput[] = saved
+          .filter(({ att }) => att.isImage && att.base64 !== undefined && att.mimeType !== undefined)
+          .map(({ att }) => ({ type: "image", data: att.base64!, mimeType: att.mimeType! }));
+        const text = action.caption ? `${action.caption}\n\n${lines.join("\n")}` : lines.join("\n");
+        // LITERAL: the caption (and attachment lines) may start with `/` —
+        // never expand as a command/template.
+        await this.submitOrQueuePrompt(action.chatId, text, {
+          ...(images.length > 0 ? { images } : {}),
+          expandPromptTemplates: false,
+        });
         return;
       }
       case "status":
