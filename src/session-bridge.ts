@@ -186,12 +186,6 @@ export interface BridgeDeps {
    */
   onPromptAccepted?: () => void;
   /**
-   * Inbound photo download: resolves the file_id to a saved file (plus the
-   * raw bytes for the image part). index.ts wires it to the Telegram client.
-   * Optional — a photo with no downloader reports a ⚠️ message instead.
-   */
-  downloadPhoto?(fileId: string, chatId: number, messageId: number): Promise<{ path: string; mimeType: string; base64: string }>;
-  /**
    * Inbound media download (ANY kind): pre-checks the 20 MB getFile cap,
    * resolves the file_id via getFile + downloadFile, and persists the bytes
    * (src/files.ts saveInboundAttachment). index.ts wires it to the Telegram
@@ -357,6 +351,11 @@ export class SessionBridge {
   /** Persistent lookup — the entry stays (re-taps execute; unknown/evicted nonces → undefined). */
   lookupRun(nonce: string): string | undefined {
     return this.pendingRuns.get(nonce);
+  }
+  /** True while a MANUAL compaction is in flight — index.ts uses this so
+   *  /stop's idle media-batch clear never swallows the compaction stop. */
+  isCompacting(): boolean {
+    return this.compactState !== undefined;
   }
   private compactState: CompactState | undefined;
   private compactDraftSeq = 0;
@@ -991,41 +990,6 @@ export class SessionBridge {
           return;
         }
         await this.submitOrQueuePrompt(action.chatId, action.text);
-        return;
-      }
-      case "photoPrompt": {
-        // B6: identical gate to the text path — never download or prompt
-        // while a MANUAL compaction is in flight.
-        if (this.compactState) {
-          await out.send(
-            action.chatId,
-            "🗜 Compaction already in progress — resend your prompt after it finishes"
-          );
-          const c = this.compactState;
-          if (c && c.draftId !== 0)
-            void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
-          return;
-        }
-        if (!this.deps.downloadPhoto) {
-          await out.send(action.chatId, "⚠️ Photo handling unavailable — no downloader is wired.");
-          return;
-        }
-        let dl: { path: string; mimeType: string; base64: string };
-        try {
-          dl = await this.deps.downloadPhoto(action.fileId, action.chatId, action.messageId);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          await out.send(action.chatId, `⚠️ Photo download failed: ${escapeHtml(msg)}`);
-          return; // NO onPromptAccepted / no spinner / no prompt — nothing may be raised
-        }
-        const text = action.caption
-          ? `${action.caption}\n\n[Attached image: ${dl.path}]`
-          : `[Attached image: ${dl.path}]`;
-        // LITERAL: the caption may start with `/` — never expand as a command/template.
-        await this.submitOrQueuePrompt(action.chatId, text, {
-          images: [{ type: "image", data: dl.base64, mimeType: dl.mimeType }],
-          expandPromptTemplates: false,
-        });
         return;
       }
       case "mediaBatchPrompt": {

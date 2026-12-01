@@ -20,7 +20,8 @@ import { PendingDialogs } from "./src/ui-dialogs.ts";
 import { runTgCompaction } from "./src/compact.ts";
 import { mergeCommands, filterCommands, customCommandMatch, toInlineResults, toCustomResult, isListable, dispatchFor, actionForDecision } from "./src/pi-commands.ts";
 import type { TgInlineQuery } from "./src/telegram-client.ts";
-import { ensureTempDir, saveInboundPhoto, stageLocalFile } from "./src/files.ts";
+import { ensureTempDir, saveInboundAttachment, stageLocalFile, TG_MAX_DOWNLOAD_BYTES } from "./src/files.ts";
+import { InboundMediaCollector, type InboundMediaItem } from "./src/inbound-media.ts";
 
 // pi's agent dir honors PI_CODING_AGENT_DIR (tests point it at a temp dir).
 const CFG = { agentDir: getAgentDir() };
@@ -71,6 +72,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
   let cfg = loadConfig(CFG);
   let state: TelegramState | undefined;
   let bridge: SessionBridge | undefined;
+  let mediaCollector: InboundMediaCollector | undefined;
   let client: TelegramClient | undefined;
   let out: Out | undefined;
   let piAdapter: TelegramPi | undefined;
@@ -227,20 +229,38 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // with the next run's settlement promise.
       isFinalizing: () => currentMirror?.isFinalizing() ?? false,
       whenFinalized: () => currentMirror?.whenFinalized() ?? Promise.resolve(),
-      // Inbound photos: resolve the file_id to a path, download the bytes, and
-      // persist the file (mode 0600) — the bridge turns the path/mimeType/base64
-      // into the literal caption text + the image part.
-      downloadPhoto: async (fileId: string, chatId: number, messageId: number) => {
-        const f = await client!.getFile(fileId);
+      // Inbound media: pre-check the size (Telegram's 20 MB bot download
+      // cap), resolve the file_id to a path, download the bytes, and persist
+      // the file (mode 0600) — the bridge turns the path/mimeType/base64 into
+      // the literal attachment lines + optional image parts.
+      downloadAttachment: async (item: InboundMediaItem, chatId: number) => {
+        if (item.fileSize !== undefined && item.fileSize > TG_MAX_DOWNLOAD_BYTES)
+          throw new Error("exceeds Telegram's 20 MB bot download limit");
+        const f = await client!.getFile(item.fileId);
         if (!f.file_path) throw new Error("Telegram did not return a file_path (file may exceed the 20 MB bot download limit)");
         const bytes = await client!.downloadFile(f.file_path);
-        return saveInboundPhoto(getTempDir(), chatId, messageId, bytes);
+        return saveInboundAttachment(getTempDir(), chatId, item.messageId, bytes, item);
       },
     };
     // A stale bridge must never dispatch — dispose it before the new instance
     // replaces it (cancels its queue, its fallback timer and any pending drain).
     bridge?.dispose();
     bridge = new SessionBridge(deps);
+    // Inbound media coalescer: the per-chat 1.5 s rolling window that merges
+    // a multi-file upload into ONE prompt. Real (unref'd) timers — a pending
+    // batch must never hold the process open.
+    mediaCollector = new InboundMediaCollector({
+      setTimer: (fn, ms) => {
+        const t = setTimeout(fn, ms);
+        t.unref?.(); // don't hold the process open if pi exits mid-upload
+        return t;
+      },
+      clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
+      // dispatch() never rejects (it catches and posts ⚠️ itself) — returning
+      // the promise is what lets flushChat() AWAIT the dispatch, so a
+      // follow-up text message lands after the batch (chronological order).
+      onFlush: (batch) => bridge?.dispatch({ kind: "mediaBatchPrompt", ...batch }),
+    });
     if (!token) {
       ui("pi-tg: no bot token — run /tg:config <bot_token>", "warning");
       return gen;
@@ -360,9 +380,29 @@ export default function piTelegram(pi: ExtensionAPI): void {
       await out.send(action.chatId, `I didn’t understand that — send /help for the command list.`, { parseMode: null });
       return;
     }
-    if (action.kind === "prompt" || action.kind === "photoPrompt") {
-      await bridge.dispatch(action);
+    if (action.kind === "mediaPrompt") {
+      // Inbound media: hand it to the coalescer — standalone singles flush
+      // at 0 ms; album/overflow items wait for the 1.5 s rolling window.
+      mediaCollector?.push(action.chatId, action.item);
       return;
+    }
+    if (action.kind === "stop" && piAdapter?.isIdle() && !bridge.isCompacting() && mediaCollector?.clearChat(action.chatId)) {
+      // /stop while idle with a pending media batch: drop the batch — there
+      // is no run to abort. The timer is cancelled, so the batch never
+      // dispatches. (Not while a manual compaction is in flight — isIdle()
+      // is true then too, and the stop must reach the compaction.)
+      await out.send(action.chatId, "⏹️ Cleared queued message(s).");
+      return;
+    }
+    if ("chatId" in action) {
+      // A media batch may be open in the coalescing window — flush it and
+      // AWAIT the dispatch so the batch lands BEFORE this message
+      // (chronological order: the files arrived first).
+      await mediaCollector?.flushChat(action.chatId);
+      if (action.kind === "prompt") {
+        await bridge.dispatch(action);
+        return;
+      }
     }
     const encoded = encodeInternal(action);
     if (encoded === null) return;
@@ -564,6 +604,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
     stopping = true;
     pollAbort?.abort(); // end the old in-flight long poll at once
     bridge?.dispose(); // a stale bridge must never dispatch — before the old poller settles
+    mediaCollector?.dispose(); // drop any open coalescing batches (stale generation)
     if (old) await old.catch(() => {});
     // A session replacement can happen while we were waiting above — in that
     // case this handler's ctx is stale and must not be used any more.
@@ -742,6 +783,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       stopping = true;
       pollAbort?.abort();
       bridge?.dispose(); // a stale bridge must never dispatch
+      mediaCollector?.dispose(); // drop any open coalescing batches (stale generation)
       // Unpaired: drain any backlog that piled up while the bot was offline so
       // it doesn't spam one "not paired" reply per stale message on startup.
       // (A /start pressed while offline is skipped too — the user re-presses it.)
@@ -782,6 +824,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
     pollAbort?.abort(); // end the in-flight long poll at once (no 50 s wait)
     dialogs?.cancelAll(); // stamp + release any pending dialogs (their TUI twins die with the runner)
     bridge?.dispose(); // cancel any queued prompts + the pending drain — polling is over
+    mediaCollector?.dispose(); // drop any open coalescing batches + cancel their timers
   });
 
   // ── mirror events ──

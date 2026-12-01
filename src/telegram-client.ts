@@ -224,6 +224,16 @@ export interface TgMessage {
   reply_to_message?: { message_id: number };
   /** Photos attached to the message (smallest resolution first, largest last). */
   photo?: TgPhotoSize[];
+  /** Album / overflow-group id — items sharing it are one multi-file upload. */
+  media_group_id?: string;
+  /** Inbound media attachments (Bot API). A GIF carries BOTH `animation` and
+   * `document` — the router checks one consistent order and emits exactly one
+   * media item per message. */
+  document?: TgDocument;
+  video?: TgVideo;
+  audio?: TgAudio;
+  voice?: TgVoice;
+  animation?: TgAnimation;
   /** Literal caption — never routed through / command parsing. */
   caption?: string;
 }
@@ -234,6 +244,52 @@ export interface TgPhotoSize {
   file_unique_id: string;
   width: number;
   height: number;
+  file_size?: number;
+}
+
+/** A document (sendDocument) — file_name/mime_type/file_size are optional
+ * (Telegram omits them when unknown). */
+export interface TgDocument {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** A video (sendVideo) — same shape as a document. */
+export interface TgVideo {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** An audio file (sendAudio) — same shape as a document. */
+export interface TgAudio {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** A voice message (sendVoice) — Telegram sends NO file_name for voice. */
+export interface TgVoice {
+  file_id: string;
+  file_unique_id: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** An animation/GIF (sendAnimation) — Telegram sets BOTH `animation` and
+ * `document` on GIFs; this is the more specific field. */
+export interface TgAnimation {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
   file_size?: number;
 }
 

@@ -146,34 +146,44 @@ test("pre-agent_start gap: E queued behind a starting B; agent_start steers E in
   await dispatchB;
 });
 
-test("queued photoPrompt: images survive the queue (expandPromptTemplates: false)", async () => {
+test("queued mediaBatchPrompt (photo item): images survive the queue (expandPromptTemplates: false)", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
-  s.deps.downloadPhoto = async (fileId: string, chatId: number, messageId: number) => ({
-    path: "/tmp/pi-tg-x/photo-7-10.jpg",
-    mimeType: "image/jpeg",
-    base64: "QUJD",
-  });
+  s.deps.downloadAttachment = async (item) => {
+    assert.equal(item.mediaKind, "photo");
+    return { path: "/tmp/pi-tg-x/photo-7-10.jpg", isImage: true, mimeType: "image/jpeg", base64: "QUJD" };
+  };
   s.startFinalize();
-  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 10, fileId: "f", caption: "hi" });
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [{ messageId: 10, fileId: "f", mediaKind: "photo" }],
+    caption: "hi",
+  });
   assert.equal(s.pi.sentPrompts.length, 0);
   s.releaseFinalize();
   await tick(); await tick(); await tick();
   assert.equal(s.pi.sentPrompts.length, 1);
   assert.equal(s.pi.sentPrompts[0]!.deliverAs, "now");
   assert.deepEqual(s.pi.sentPrompts[0]!.images, [{ type: "image", data: "QUJD", mimeType: "image/jpeg" }]);
+  assert.equal(s.pi.sentPrompts[0]!.expandPromptTemplates, false);
 });
 
-test("failed downloadPhoto aborts before the queue gate — no queued push, no spinner", async () => {
+test("failed downloadAttachment aborts before the queue gate — no queued push, no spinner", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
   s.startFinalize();
-  s.deps.downloadPhoto = async () => { throw new Error("boom"); };
-  await bridge.dispatch({ kind: "photoPrompt", chatId: 7, messageId: 1, fileId: "f", caption: "hi" });
+  s.deps.downloadAttachment = async () => { throw new Error("boom"); };
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [{ messageId: 1, fileId: "f", mediaKind: "photo", filename: "photo.jpg" }],
+    caption: "hi",
+  });
   assert.equal(s.pi.sentPrompts.length, 0);
   assert.equal(s.accepted(), 0);
   assert.equal(queuedCount(bridge), 0, "nothing queued for a prompt that fails");
-  assert.match(lastSend(s.out), /⚠️ Photo download failed/);
+  assert.match(lastSend(s.out), /⚠️ photo.jpg: boom/);
 });
 
 test("/stop while idle with queued prompts clears the queue and replies", async () => {

@@ -110,11 +110,20 @@ Pi Coding Agent ⇄ Pi-Tg (extension) ⇄ Telegram Bot API ⇄ Telegram (phone)
 
 ## Images & file attachments
 
-- **Sending photos to Pi:** send a photo in the chat, with or without a
-  caption. The caption is used verbatim as the prompt text — never routed
-  through `/` command parsing or template expansion — and the photo arrives
-  as an image part of the prompt. Telegram re-encodes every photo as a lossy
-  JPEG, so the attachment Pi sees is the compressed version, not the original.
+- **Sending media to Pi:** send a photo, document, video, audio, voice
+  message, or animation (GIF) in the chat, with or without a caption. The
+  caption is used verbatim as the prompt text — never routed through `/`
+  command parsing or template expansion — and every file lands on disk (mode
+  `0600`) as an `[Attached image: …]` / `[Attached file: …]` line in the
+  prompt. Files whose magic bytes are a supported raster image (JPEG/PNG/
+  GIF/WebP) also ride along as an inline image part; everything else is a
+  path the agent reads with its file tools. Multi-file uploads (albums, and
+  Telegram's overflow groups beyond 10 files) are coalesced into ONE prompt
+  by a 1.5 s rolling window; a standalone single file dispatches immediately.
+  A file over Telegram's 20 MB bot download limit is skipped with a ⚠️
+  warning and never sinks the rest of the batch. Telegram re-encodes every
+  photo as a lossy JPEG, so the attachment Pi sees is the compressed version,
+  not the original.
 - **Receiving files from Pi:** the agent has a `pi_tg_send_file` tool that
   attaches local files — screenshots, images, archives, reports — as Telegram
   **documents**, byte-for-byte. It is active only while the bot is paired and
@@ -284,7 +293,7 @@ internal config fields are documented in
 ## Known limitations (v1)
 
 - One owner; private chats only (no groups).
-- Inbound media is limited to compressed photos (uncompressed documents, audio, video, and stickers are ignored); outbound files of any type go through `pi_tg_send_file`.
+- Inbound media: photos, documents, video, audio, voice, and animation (GIF) — files over Telegram's 20 MB bot download limit are skipped with a ⚠️ warning; stickers and other media types are still ignored. Outbound files of any type go through `pi_tg_send_file`.
 - No answer-callbacks — Telegram’s spinner dismisses itself.
 - Session card omits the first-prompt snippet (it appears in `/sessions` lists).
 - Polling stops when the TUI closes (by design).
