@@ -284,7 +284,7 @@ internal config fields are documented in
 ## Known limitations (v1)
 
 - One owner; private chats only (no groups).
-- Text in, text out (no image/file input).
+- Inbound media is limited to compressed photos (uncompressed documents, audio, video, and stickers are ignored); outbound files of any type go through `pi_tg_send_file`.
 - No answer-callbacks — Telegram’s spinner dismisses itself.
 - Session card omits the first-prompt snippet (it appears in `/sessions` lists).
 - Polling stops when the TUI closes (by design).

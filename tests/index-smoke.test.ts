@@ -11,7 +11,7 @@
 // importing index.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { blocksToPlainText, type TgBlock } from "../src/rich-blocks.ts";
@@ -1577,6 +1577,9 @@ test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped 
     globalThis.fetch = realFetch;
   });
   const fileDir = mkdtempSync(join(tmpdir(), "pi-tg-smoke-out-"));
+  t.after(() => {
+    try { rmSync(fileDir, { recursive: true, force: true }); } catch { /* already gone */ }
+  });
   const validPath = join(fileDir, "shot.png");
   writeFileSync(validPath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   const missingPath = join(fileDir, "missing.png");
@@ -1629,6 +1632,9 @@ test("smoke: a Telegram prompt sent while m3 is in flight queues, then dispatche
     globalThis.fetch = realFetch;
   });
   const fileDir = mkdtempSync(join(tmpdir(), "pi-tg-smoke-queue-"));
+  t.after(() => {
+    try { rmSync(fileDir, { recursive: true, force: true }); } catch { /* already gone */ }
+  });
   const filePath = join(fileDir, "shot.png");
   writeFileSync(filePath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   const calls: { method: string; body: Record<string, unknown>; markdown: string; id?: number; bodyBytes?: Uint8Array }[] = [];

@@ -193,7 +193,7 @@ export class FileAccessError extends Error {
 
 ## Tasks (TDD — failing test first in each step)
 
-- [ ] **Task 1 — `src/files.ts`: stat-only `OutFile`, `accessSync(R_OK)`, `mimeFor`, and `preflightAndGroupFiles`**
+- [x] **Task 1 — `src/files.ts`: stat-only `OutFile`, `accessSync(R_OK)`, `mimeFor`, and `preflightAndGroupFiles`**
   - **Red:** Update `tests/files.test.ts`:
     - `stageLocalFile` returns `{ path, filename, size, mimeType? }` without reading file bytes; catches missing (`"file not found"`), directory (`"not a regular file"`), `0`-byte (`"empty file"`), `chmod 000` where supported (`"unreadable file"`), and `> maxFileBytes`.
     - `mimeFor` maps known extensions case-insensitively and returns `undefined` for unknown extensions.
@@ -201,7 +201,7 @@ export class FileAccessError extends Error {
   - **Green:** Update `OutFile` and `stageLocalFile` in `src/files.ts` (drop `readFileSync`), implement `mimeFor`, `GROUP_MAX_FILES`, `GROUP_MAX_BYTES`, and `preflightAndGroupFiles`. *(Temporarily adapt downstream `OutFile` test helpers or land type adapters cleanly if needed; verify `files.test.ts` directly.)*
   - **Verify:** `node --test tests/files.test.ts` and `node --test tests/boundary.test.ts`.
 
-- [ ] **Task 2 — `src/telegram-client.ts` & `tests/fake-fetch.ts`: `ReadableStream.from` multipart, `FileAccessError`, `sendChatAction`**
+- [x] **Task 2 — `src/telegram-client.ts` & `tests/fake-fetch.ts`: `ReadableStream.from` multipart, `FileAccessError`, `sendChatAction`**
   - **Red:** Update `tests/fake-fetch.ts` to drain `ReadableStream` request bodies into `capturedBodyBytes?: Uint8Array`. In `tests/telegram-client.test.ts`, add failing tests for:
     - Pre-flight missing/directory/`0`-byte file throws `FileAccessError(filePath, filename, reason)` with `0` `fetch` calls.
     - Mid-stream read error or short read (file truncated mid-stream) rejects with `FileAccessError` naming that exact `filePath` and closes the stream FD.
@@ -211,7 +211,7 @@ export class FileAccessError extends Error {
   - **Green:** Implement `FileAccessError`, `encodeMultipartFilename`, `buildMultipartStream` (`ReadableStream.from` async generator with `finally { s.destroy() }`), `callMultipartStream`, and `sendChatAction` in `src/telegram-client.ts`.
   - **Verify:** `node --test tests/telegram-client.test.ts`.
 
-- [ ] **Task 3 — `src/wiring.ts`, `src/session-bridge.ts`, `src/mirror.ts` & `tests/fake-pi.ts`: `Out.sendFileBatch`, `sendChatAction` seam, per-batch exclusion, heartbeat & 1-ping `m3`**
+- [x] **Task 3 — `src/wiring.ts`, `src/session-bridge.ts`, `src/mirror.ts` & `tests/fake-pi.ts`: `Out.sendFileBatch`, `sendChatAction` seam, per-batch exclusion, heartbeat & 1-ping `m3`**
   - **Red:** Update `tests/wiring.test.ts` and `tests/mirror-files.test.ts`:
     - `wiring.test.ts`: `makeOut.sendFileBatch` (`1` → `sendDocument`, `2..10` → `sendMediaGroup`, records `sentIds` + `persist()` per batch); `makeOut.sendChatAction` passthrough & no-op fallback when absent on `ClientLike`; `makeTelegramPi.waitForIdle` resolves when `cmdCtx` is absent and `sessionCtx.isIdle()` is true.
     - `mirror-files.test.ts`:
@@ -224,7 +224,7 @@ export class FileAccessError extends Error {
   - **Green:** Implement `Out.sendFileBatch` + `Out.sendChatAction` in `src/session-bridge.ts`, `src/wiring.ts`, and `tests/fake-pi.ts`; implement `RunSnapshot`, `isFinalizing()`, `whenFinalized()`, `deliverFiles`, `upload_document` heartbeat, and 1-ping `⚠️` emission in `src/mirror.ts`.
   - **Verify:** `./node_modules/.bin/tsc --noEmit` and `node --test tests/wiring.test.ts tests/mirror-*.test.ts`.
 
-- [ ] **Task 4 — `src/session-bridge.ts`: event-driven bridge prompt queue (`tests/bridge-queue.test.ts`)**
+- [x] **Task 4 — `src/session-bridge.ts`: event-driven bridge prompt queue (`tests/bridge-queue.test.ts`)**
   - **Red:** Create `tests/bridge-queue.test.ts` covering:
     - Prompt `B` arriving while `isFinalizing()` is `true` (even during `m1`/`m2` or while `"⚡️ Message queued"` HTTP send is slow): pushes synchronously before `await out.send`, sends `"⚡️ Message queued"`, does **not** call `onPromptAccepted` while finalizing, and awaits `deps.whenFinalized()` (works with `cmdCtx` unset!).
     - Burst `B, C, D` arriving while finalizing: once `whenFinalized()` resolves, `B` dispatches with `"now"` (`onPromptAccepted` called once), `C` and `D` hold until `bridge.onAgentStart()` fires and then dispatch in exact order with `"steer"`.
@@ -235,7 +235,7 @@ export class FileAccessError extends Error {
   - **Green:** Implement `submitOrQueuePrompt`, `kickDrain`, `onAgentStart`, `onAgentSettled`, `dispose`, and `/stop` queue clearing in `src/session-bridge.ts`.
   - **Verify:** `./node_modules/.bin/tsc --noEmit` and `node --test tests/bridge-*.test.ts`.
 
-- [ ] **Task 5 — `index.ts` & `tests/index-smoke.test.ts`: wire queue & lifecycle seams + full verification**
+- [x] **Task 5 — `index.ts` & `tests/index-smoke.test.ts`: wire queue & lifecycle seams + full verification**
   - **Red:** Update `tests/index-smoke.test.ts`:
     - Adapt `scriptedWire` + smoke test #18 (`pi_tg_send_file stages valid files into m3...`) to read the streamed multipart body (`await new Response(init.body).text()` / bytes) instead of `init.body instanceof FormData`.
     - Add a smoke test proving a Telegram prompt sent while `m3` (`sendDocument`) is in flight replies `"⚡️ Message queued"`, emits `sendChatAction("upload_document")`, lets `m3` finish first, and only then dispatches the queued prompt + spawns the new run's draft.

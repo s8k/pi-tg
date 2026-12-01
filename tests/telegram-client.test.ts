@@ -1,12 +1,24 @@
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TelegramClient, TgError, TgNetworkError, pollLoop, encodeMultipartFilename, buildMultipartStream, FileAccessError } from "../src/telegram-client.ts";
 import type { FetchLike, InputRichMessage } from "../src/telegram-client.ts";
 import { BOT_COMMANDS } from "../src/bot-commands.ts";
 import { makeFakeFetch } from "./fake-fetch.ts";
+
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(d);
+  return d;
+}
+after(() => {
+  for (const d of tempDirs) {
+    try { rmSync(d, { recursive: true, force: true }); } catch { /* already gone */ }
+  }
+});
 
 test("call: ok:true → result, correct URL + JSON body", async () => {
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { hello: 1 } } }));
@@ -546,7 +558,7 @@ function freshFile(dir: string, name: string, bytes: number | string): { path: s
 }
 
 test("sendDocument: streams multipart — duplex half, content-type + exact content-length", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const f = freshFile(dir, "shot.png", 500);
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 99, chat: { id: 7, type: "private" }, date: 1 } } }));
   const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
@@ -573,7 +585,7 @@ test("sendDocument: streams multipart — duplex half, content-type + exact cont
 });
 
 test("sendDocument: 429 → fresh streamed body retried once", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const f = freshFile(dir, "a.png", 100);
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 5, chat: { id: 7, type: "private" }, date: 1 } } }));
   ff.queue.push({ status: 429, body: { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 1 } } });
@@ -589,7 +601,7 @@ test("sendDocument: 429 → fresh streamed body retried once", async () => {
 });
 
 test("sendMediaGroup: multipart with f0/f1 parts", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const a = freshFile(dir, "a.png", 3);
   const b = freshFile(dir, "b.png", 4);
   const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: [{ message_id: 1, chat: { id: 7, type: "private" }, date: 1 }, { message_id: 2, chat: { id: 7, type: "private" }, date: 2 }] } }));
@@ -616,7 +628,7 @@ test("sendMediaGroup: multipart with f0/f1 parts", async () => {
 });
 
 test("sendDocument: pre-flight failures throw FileAccessError with 0 fetch calls", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const zero = join(dir, "empty.png");
   writeFileSync(zero, "");
   const missing = join(dir, "nope.png");
@@ -643,7 +655,7 @@ test("sendDocument: pre-flight failures throw FileAccessError with 0 fetch calls
 });
 
 test("sendDocument: a network error wraps the FileAccessError in the .cause chain → unwrapped", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const p = join(dir, "wrapped.bin");
   writeFileSync(p, Buffer.alloc(64, 0x61));
   // A single-level wrap (Undici-style) and a multi-level wrap (aggregate)
@@ -668,7 +680,7 @@ test("sendDocument: a network error wraps the FileAccessError in the .cause chai
 });
 
 test("sendDocument: a plain network failure → TgNetworkError (no wrapped cause)", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const p = join(dir, "net.bin");
   writeFileSync(p, Buffer.alloc(64, 0x61));
   const ff = makeFakeFetch(async () => {
@@ -682,7 +694,7 @@ test("sendDocument: a plain network failure → TgNetworkError (no wrapped cause
 });
 
 test("sendDocument: file truncated mid-stream → FileAccessError, FD closed, then sendable again", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const p = join(dir, "mid.bin");
   writeFileSync(p, Buffer.alloc(1024 * 1024, 0x61));
   const ff = makeFakeFetch(async () => {
@@ -720,7 +732,7 @@ test("encodeMultipartFilename: pure-ASCII names stay unchanged (no filename*)", 
   assert.equal(encodeMultipartFilename("a file (1).png"), 'filename="a file (1).png"');
 });
 
-test("encodeMultipartFilename: RFC 5987 — attr-char chars (', (, ), *) percent-encoded in filename*", () => {
+test("encodeMultipartFilename: RFC 5987 — non-attr-char chars (', (, ), *) percent-encoded in filename*", () => {
   const encoded = encodeMultipartFilename("éry (final)'.mp4*");
   assert.equal(
     encoded,
@@ -737,7 +749,7 @@ test("encodeMultipartFilename: control chars percent-encoded in the fallback", (
 });
 
 test("sendDocument: UTF-8 + space filename → ASCII-only headers + exact content-length", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const fname = "café 1.png";
   const p = join(dir, fname);
   writeFileSync(p, Buffer.alloc(64, 0x62));
@@ -782,7 +794,7 @@ test("sendChatAction: 200 → resolves without throwing", async () => {
   assert.equal(await c.sendChatAction(7, "upload_document"), true);
 });
 test("buildMultipartStream: re-checks maxFileBytes per attempt — overgrown file throws FileAccessError", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const p = join(dir, "grown.png");
   writeFileSync(p, Buffer.alloc(64, 0x62));
   const file = { path: p, filename: "grown.png", size: 64 };
@@ -802,7 +814,7 @@ test("buildMultipartStream: re-checks maxFileBytes per attempt — overgrown fil
 });
 
 test("buildMultipartStream: throws when a file has no field name (explicit fieldNames, never inferred)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-tg-client-"));
+  const dir = tempDir("pi-tg-client-");
   const p = join(dir, "x.png");
   writeFileSync(p, Buffer.alloc(16, 0x61));
   const file = { path: p, filename: "x.png", size: 16 };
