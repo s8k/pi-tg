@@ -1,6 +1,169 @@
 /** Structural fetch — the real global `fetch` satisfies it; tests inject a fake. */
+import { accessSync, constants, createReadStream, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { ReadableStream } from "node:stream/web";
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import type { TgBlock } from "./rich-blocks.ts";
+import type { OutFile } from "./files.ts";
+import { formatBytes } from "./files.ts";
+
+/** A staged file that cannot be sent (missing/unreadable/empty/not a file). Carries path + filename for per-file exclusion. */
+export class FileAccessError extends Error {
+  readonly filePath: string;
+  readonly filename: string;
+  readonly reason: string;
+  constructor(filePath: string, filename: string, reason: string) {
+    super(`${filename}: ${reason}`);
+    this.filePath = filePath;
+    this.filename = filename;
+    this.reason = reason;
+  }
+}
+
+/**
+ * 100%-ASCII filename header for multipart Content-Disposition (WHATWG
+ * `FormData` escaping): `"` → %22, `\r` → %0D, `\n` → %0A, and any other
+ * non-ASCII code unit (> 0x7e or < 0x20) percent-encoded via
+ * `encodeURIComponent`. When non-ASCII was present, also appends an RFC 5987
+ * `filename*=UTF-8''<rfc5987>` so the original name survives the round trip.
+ */
+export function encodeMultipartFilename(name: string): string {
+  let safe = "";
+  let hasNonAscii = false;
+  for (const c of name) {
+    const code = c.codePointAt(0)!;
+    if (c === '"' || c === "\r" || c === "\n") {
+      safe += c === '"' ? "%22" : c === "\r" ? "%0D" : "%0A";
+      continue;
+    }
+    if (code > 0x7e) {
+      hasNonAscii = true; // true non-ASCII — the RFC 5987 extension preserves it
+      safe += encodeURIComponent(c);
+      continue;
+    }
+    if (code < 0x20) {
+      safe += encodeURIComponent(c); // control chars — fallback-only, no filename*
+      continue;
+    }
+    safe += c;
+  }
+  const fallback = `filename="${safe}"`;
+  if (!hasNonAscii) return fallback;
+  return `${fallback}; filename*=UTF-8''${rfc5987(name)}`;
+}
+
+/** RFC 5987 §3 value-string percent-encoding. encodeURIComponent leaves
+ * ', (, ), * unencoded — none of which are attr-char (§3: ALPHA/DIGIT plus
+ * !, #, $, &, +, -, ., ^, _, backtick, |, ~) — so they must be percent-encoded
+ * explicitly for strict filename* parsers. */
+function rfc5987(name: string): string {
+  return encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/**
+ * Pre-validate + pre-encode a multipart body, then stream it via
+ * `ReadableStream.from` + `createReadStream` (flat memory, FD cleanup in
+ * `finally`). Used per attempt: the caller regenerates the stream each 429
+ * retry. Every file is statSync'd + accessSync'd here (before any fetch) —
+ * a failure throws `FileAccessError` immediately (no fetch call).
+ * `maxFileBytes` (when provided) is re-checked per attempt — a file that
+ * grew past the cap since preflight is excluded, not streamed.
+ *
+ * `contentLength` is computed from the exact pre-encoded Uint8Array headers
+ * + the refreshed file stat size, so it always matches the body stream.
+ *
+ * `fieldNames` is the per-file multipart field name (`document` for
+ * sendDocument, `f<i>` for sendMediaGroup) — explicit so the transport is
+ * never coupled to array length.
+ */
+export function buildMultipartStream(
+  files: OutFile[],
+  fields: Record<string, string>,
+  fieldNames: string[],
+  maxFileBytes?: number,
+): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
+  const boundary = `----pi-tg-${randomUUID()}`;
+  const te = new TextEncoder();
+  const CRLF = Buffer.from([0x0d, 0x0a]);
+  const closingBytes = te.encode(`--${boundary}--\r\n`);
+
+  // Pre-flight every file part (fresh stat per attempt, before any stream exists).
+  const prepared = files.map((file, i) => {
+    let stat;
+    try {
+      stat = statSync(file.path);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      throw new FileAccessError(file.path, file.filename, code === "ENOENT" ? "file not found" : "unreadable file");
+    }
+    if (!stat.isFile()) throw new FileAccessError(file.path, file.filename, "not a regular file");
+    try {
+      accessSync(file.path, constants.R_OK);
+    } catch {
+      throw new FileAccessError(file.path, file.filename, "unreadable file");
+    }
+    if (stat.size === 0) throw new FileAccessError(file.path, file.filename, "empty file");
+    // Re-check the size cap per attempt (the file may have grown between the
+    // preflight and this attempt) — never stream oversized bytes.
+    if (maxFileBytes !== undefined && stat.size > maxFileBytes)
+      throw new FileAccessError(
+        file.path,
+        file.filename,
+        `exceeds Telegram limit (${formatBytes(stat.size)} > ${formatBytes(maxFileBytes)})`,
+      );
+    const fieldName = fieldNames[i];
+    if (fieldName === undefined) throw new Error(`missing field name for file #${i}`);
+    const encoded = encodeMultipartFilename(file.filename);
+    const mimeType = file.mimeType ?? "application/octet-stream";
+    const headerBytes = te.encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"; ${encoded}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+    );
+    return { file, headerBytes, size: stat.size };
+  });
+
+  const fieldParts = Object.entries(fields).map(([name, value]) => ({
+    headerBytes: te.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n`),
+    bodyBytes: te.encode(value),
+  }));
+
+  const contentLength =
+    fieldParts.reduce((n, p) => n + p.headerBytes.byteLength + p.bodyBytes.byteLength + 2, 0) +
+    prepared.reduce((n, p) => n + p.headerBytes.byteLength + p.size + 2, 0) +
+    closingBytes.byteLength;
+
+  const contentType = `multipart/form-data; boundary=${boundary}`;
+
+  const body = ReadableStream.from((async function* (): AsyncGenerator<Uint8Array> {
+    for (const part of fieldParts) {
+      yield part.headerBytes;
+      yield part.bodyBytes;
+      yield CRLF;
+    }
+    for (const fp of prepared) {
+      yield fp.headerBytes;
+      const s = createReadStream(fp.file.path, { start: 0, end: fp.size - 1 });
+      let received = 0;
+      try {
+        for await (const chunk of s) {
+          received += chunk.length;
+          yield chunk;
+        }
+        if (received < fp.size) {
+          throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
+        }
+      } catch (err) {
+        if (err instanceof FileAccessError) throw err;
+        throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
+      } finally {
+        s.destroy();
+      }
+      yield CRLF;
+    }
+    yield closingBytes;
+  })());
+
+  return { body, contentType, contentLength };
+}
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -59,6 +222,83 @@ export interface TgMessage {
    * forwarded rich message) carries blocks and NO `text` field. */
   rich_message?: InputRichMessage;
   reply_to_message?: { message_id: number };
+  /** Photos attached to the message (smallest resolution first, largest last). */
+  photo?: TgPhotoSize[];
+  /** Album / overflow-group id — items sharing it are one multi-file upload. */
+  media_group_id?: string;
+  /** Inbound media attachments (Bot API). A GIF carries BOTH `animation` and
+   * `document` — the router checks one consistent order and emits exactly one
+   * media item per message. */
+  document?: TgDocument;
+  video?: TgVideo;
+  audio?: TgAudio;
+  voice?: TgVoice;
+  animation?: TgAnimation;
+  /** Literal caption — never routed through / command parsing. */
+  caption?: string;
+}
+
+/** One PhotoSize entry — the largest (last) is the highest resolution. */
+export interface TgPhotoSize {
+  file_id: string;
+  file_unique_id: string;
+  width: number;
+  height: number;
+  file_size?: number;
+}
+
+/** A document (sendDocument) — file_name/mime_type/file_size are optional
+ * (Telegram omits them when unknown). */
+export interface TgDocument {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** A video (sendVideo) — same shape as a document. */
+export interface TgVideo {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** An audio file (sendAudio) — same shape as a document. */
+export interface TgAudio {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** A voice message (sendVoice) — Telegram sends NO file_name for voice. */
+export interface TgVoice {
+  file_id: string;
+  file_unique_id: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** An animation/GIF (sendAnimation) — Telegram sets BOTH `animation` and
+ * `document` on GIFs; this is the more specific field. */
+export interface TgAnimation {
+  file_id: string;
+  file_unique_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/** Result of getFile: the file's path relative to the file endpoint. */
+export interface TgFile {
+  file_id: string;
+  file_unique_id?: string;
+  file_size?: number;
+  file_path?: string;
 }
 
 export interface TgCallbackQuery {
@@ -221,7 +461,7 @@ const MAX_429_RETRIES = 3;
  * retry (or a late success) ships stale state. They fail fast with
  * `retryAfter`; the caller (Mirror) paces the retry with fresh content.
  */
-const NO_429_RETRY = new Set<string>(["sendRichMessageDraft"]);
+const NO_429_RETRY = new Set<string>(["sendRichMessageDraft", "sendChatAction"]);
 
 export class TelegramClient {
   token: string;
@@ -397,5 +637,136 @@ export class TelegramClient {
 
   getUpdates(offset: number, timeoutSec = 50, signal?: AbortSignal): Promise<TgUpdate[]> {
     return this.call("getUpdates", { offset, timeout: timeoutSec, allowed_updates: ["message", "callback_query", "edited_message", "stopped_message_generation", "inline_query", "chosen_inline_result"] }, { signal }) as Promise<TgUpdate[]>;
+  }
+
+  /**
+   * Multipart POST (multipart/form-data) shared by the file-upload methods.
+   * `buildForm()` is called FRESH on every attempt — a consumed FormData body
+   * cannot be re-sent, so the 429 retry rebuilds the stream from disk.
+   * `duplex: "half"` + `content-length` header for streamed bodies.
+   * Shares call()'s response handling: JSON parse, ok:false → TgError,
+   * 429 → sleep retry_after & retry (max 3). A pre-flight or mid-stream
+   * FileAccessError is rethrown DIRECTLY (never wrapped in TgNetworkError).
+   */
+  private async callMultipartStream(method: string, build: () => { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number }): Promise<unknown> {
+    const url = `https://api.telegram.org/bot${this.token}/${method}`;
+    const max429 = NO_429_RETRY.has(method) ? 0 : MAX_429_RETRIES;
+    let attempt = 0;
+    for (;;) {
+      const { body, contentType, contentLength } = build();
+      let res: Response;
+      try {
+        res = await this.fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": contentType, "content-length": String(contentLength) } as Record<string, string>,
+          body,
+          duplex: "half",
+        } as RequestInit);
+      } catch (err) {
+        if (err instanceof FileAccessError) throw err;
+        // Walk the .cause chain (bounded, cycle-guard) — Undici may wrap the
+        // failure a level or two deep; the preflight/mid-stream failure must
+        // reach the caller as the FileAccessError it is.
+        let cur: unknown = err;
+        for (let depth = 0; depth < 16 && cur !== undefined && cur !== null; depth++) {
+          const cause = (cur as { cause?: unknown } | undefined)?.cause;
+          if (cause instanceof FileAccessError) throw cause;
+          if (cause === cur || cause === undefined || cause === null) break;
+          cur = cause;
+        }
+        throw new TgNetworkError(method, err);
+      }
+      let data: {
+        ok: boolean;
+        result?: unknown;
+        error_code?: number;
+        description?: string;
+        parameters?: { retry_after?: number };
+      };
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        throw new TgNetworkError(method, new Error(`non-JSON response (HTTP ${res.status})`));
+      }
+      if (data.ok) return data.result;
+      const code = data.error_code ?? 0;
+      if (code === 429 && attempt < max429) {
+        attempt++;
+        await this.sleep((data.parameters?.retry_after ?? 3) * 1000);
+        continue;
+      }
+      throw new TgError(method, code, data.description ?? "unknown error", data.parameters?.retry_after);
+    }
+  }
+
+  /** Resolve a file_id to its (relative) path via the Bot API file endpoint. */
+  getFile(fileId: string): Promise<TgFile> {
+    return this.call("getFile", { file_id: fileId }) as Promise<TgFile>;
+  }
+
+  /**
+   * Download a file by its (relative) file_path: GET the file endpoint.
+   * Network failure → TgNetworkError; a non-OK response → TgError with the
+   * server's error_code (falling back to the HTTP status).
+   */
+  async downloadFile(filePath: string): Promise<Uint8Array> {
+    const url = `https://api.telegram.org/file/bot${this.token}/${filePath}`;
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, { method: "GET" });
+    } catch (err) {
+      throw new TgNetworkError("downloadFile", err);
+    }
+    if (!res.ok) {
+      let code = res.status;
+      let description = "download failed";
+      try {
+        const data = (await res.json()) as { error_code?: number; description?: string };
+        if (typeof data.error_code === "number") code = data.error_code;
+        if (typeof data.description === "string" && data.description !== "") description = data.description;
+      } catch {
+        // non-JSON error body — keep the HTTP status + default description
+      }
+      throw new TgError("downloadFile", code, description);
+    }
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
+  }
+
+  /**
+   * Send one unmodified document (multipart/form-data, streamed from disk).
+   * A pre-flight or mid-stream FileAccessError propagates directly (mirror
+   * catches it and excludes the file per-file).
+   */
+  async sendDocument(chatId: number, file: OutFile, opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<TgSentMessage> {
+    const fields: Record<string, string> = { chat_id: String(chatId) };
+    if (opts?.disableNotification) fields.disable_notification = "true";
+    const result = await this.callMultipartStream("sendDocument", () => buildMultipartStream([file], fields, ["document"], opts?.maxFileBytes));
+    return result as TgSentMessage;
+  }
+
+  /** Send 2..10 unmodified documents as a media group (streamed from disk). */
+  async sendMediaGroup(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<TgSentMessage[]> {
+    const fields: Record<string, string> = {
+      chat_id: String(chatId),
+      media: JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
+    };
+    if (opts?.disableNotification) fields.disable_notification = "true";
+    const result = await this.callMultipartStream("sendMediaGroup", () =>
+      buildMultipartStream(files, fields, files.map((_, i) => `f${i}`), opts?.maxFileBytes),
+    );
+    return result as TgSentMessage[];
+  }
+
+  /**
+   * Start an "upload_document" (etc.) chat action. Fire-and-forget from the
+   * caller's perspective — the mirror's heartbeat swallows rejections.
+   * Exempt from 429 sleep-and-retry (a short transient pause is not worth it).
+   */
+  sendChatAction(
+    chatId: number,
+    action: "upload_document" | "typing" | "upload_photo" | "upload_video" | "upload_audio" | "upload_voice" | "upload_video_note" | "record_video",
+  ): Promise<boolean> {
+    return this.call("sendChatAction", { chat_id: chatId, action }) as Promise<boolean>;
   }
 }

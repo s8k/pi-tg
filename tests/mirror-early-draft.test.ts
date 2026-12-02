@@ -72,3 +72,50 @@ test("onPromptAccepted after finalization: a fresh draft with a clean log", asyn
   assert.ok(last.blocks?.some((b) => b.type === "thinking"), "the new draft shows the spinner");
   assert.equal(m.hasLiveDraft(), true);
 });
+
+test("cancelEarlyDraft: the early draft is retired, the heartbeat stops, the settlement promise resolves — the next run re-arms", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0, draftHeartbeatMs: 17000 });
+  const m = new Mirror(h.deps);
+  m.onPromptAccepted();
+  await tick();
+  const spawn = drafts(h.out.calls).at(-1);
+  assert.ok(spawn, "the early draft spawned");
+  assert.equal(m.hasLiveDraft(), true);
+  const before = h.out.calls.length;
+
+  m.cancelEarlyDraft(); // the bridge aborted during preflight — no run ever starts
+  assert.equal(m.hasLiveDraft(), false, "the live draft is retired");
+  const settled = await Promise.race([
+    m.whenSettled().then(() => true),
+    new Promise((r) => setTimeout(() => r(false), 50)),
+  ]);
+  assert.equal(settled, true, "the settlement promise resolves — wrapWaitForIdle's stamp lands (no leak)");
+
+  h.advance(17000 * 3);
+  await tick();
+  assert.equal(h.out.calls.length, before, "no heartbeat re-sends the dead draft (no leak)");
+
+  // the next run re-arms cleanly — not an early-return on the stale "work" phase
+  const draftsBefore = h.out.calls.filter((c) => c.kind === "sendDraft").length;
+  m.onPromptAccepted();
+  await tick();
+  assert.ok(h.out.calls.filter((c) => c.kind === "sendDraft").length > draftsBefore, "a fresh draft spawns for the next run");
+  assert.equal(m.hasLiveDraft(), true, "a live draft for the next run");
+});
+
+test("cancelEarlyDraft clears the pending update and the drain timer — no send to the retired draft", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 500, draftHeartbeatMs: 17000 });
+  const m = new Mirror(h.deps);
+  m.onPromptAccepted();
+  await tick();
+  assert.ok(drafts(h.out.calls).at(-1), "the early draft spawned");
+  m.onAssistantUpdate(textMsg("hello")); // window open → sent, then the window closes (nextDraftAt = now + 500)
+  await tick();
+  const afterFirst = h.out.calls.length;
+  m.onAssistantUpdate(textMsg("hello world")); // window closed → queued in pending, drain timer armed
+  assert.equal(h.out.calls.length, afterFirst, "the update is queued behind the throttle window — not sent yet");
+  m.cancelEarlyDraft(); // the bridge aborted during preflight
+  h.advance(500); // the drain timer's deadline passes
+  await tick(); await tick();
+  assert.equal(h.out.calls.length, afterFirst, "no send to the retired draft — the pending update and the drain timer were cleared");
+});

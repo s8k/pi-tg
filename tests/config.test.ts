@@ -199,3 +199,10 @@ test("saveConfig/loadConfig round-trip: encoded on disk, decoded in memory", () 
   assert.equal(JSON.parse(readFileSync(path, "utf-8")).botToken, Buffer.from(token, "utf-8").toString("base64"));
   assert.equal(loadConfig(opts).botToken, token);
 });
+
+test("sanitize: maxFileBytes — default 50 MB, below-min falls back to default, in-range kept", () => {
+  assert.equal(DEFAULTS.maxFileBytes, 50 * 1024 * 1024);
+  assert.equal(sanitize({}).maxFileBytes, 50 * 1024 * 1024);
+  assert.equal(sanitize({ maxFileBytes: 100 }).maxFileBytes, 50 * 1024 * 1024);
+  assert.equal(sanitize({ maxFileBytes: 200 * 1024 * 1024 }).maxFileBytes, 200 * 1024 * 1024);
+});

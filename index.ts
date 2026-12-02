@@ -20,6 +20,8 @@ import { PendingDialogs } from "./src/ui-dialogs.ts";
 import { runTgCompaction } from "./src/compact.ts";
 import { mergeCommands, filterCommands, customCommandMatch, toInlineResults, toCustomResult, isListable, dispatchFor, actionForDecision } from "./src/pi-commands.ts";
 import type { TgInlineQuery } from "./src/telegram-client.ts";
+import { ensureTempDir, saveInboundAttachment, stageLocalFile, TG_MAX_DOWNLOAD_BYTES } from "./src/files.ts";
+import { InboundMediaCollector, type InboundMediaItem } from "./src/inbound-media.ts";
 
 // pi's agent dir honors PI_CODING_AGENT_DIR (tests point it at a temp dir).
 const CFG = { agentDir: getAgentDir() };
@@ -70,6 +72,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
   let cfg = loadConfig(CFG);
   let state: TelegramState | undefined;
   let bridge: SessionBridge | undefined;
+  let mediaCollector: InboundMediaCollector | undefined;
   let client: TelegramClient | undefined;
   let out: Out | undefined;
   let piAdapter: TelegramPi | undefined;
@@ -100,6 +103,30 @@ export default function piTelegram(pi: ExtensionAPI): void {
   // unpaired / manual / no result yet).
   let autoCompactLane: "mirror" | "bridge" | undefined;
 
+  // ── inbound/outbound file support (pi_tg_send_file + photo prompts) ──
+  // A single per-process temp directory for inbound photo persistence (created
+  // lazily on the first photo; the agent dir is a fallback root if the OS temp
+  // dir is unusable).
+  let tempDir: string | undefined;
+  const getTempDir = (): string => (tempDir ??= ensureTempDir({ fallbackRoot: CFG.agentDir }));
+
+  /**
+   * The outbound file tool is active iff the bot is paired AND the output level
+   * is not mute — a mute bot must not stage attachments that would never be
+   * visible (and a gallery the user can't see is a leaked affordance). Called
+   * inside persist() (every config mutation) and right after the config is
+   * (re)loaded in session_start; a no-op when the current list already matches.
+   */
+  const SEND_FILE_TOOL = "pi_tg_send_file";
+  const syncToolVisibility = (): void => {
+    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+    const want = cfg.ownerId !== undefined && cfg.level !== "mute";
+    const cur = pi.getActiveTools();
+    const has = cur.includes(SEND_FILE_TOOL);
+    if (want && !has) pi.setActiveTools([...cur, SEND_FILE_TOOL]);
+    else if (!want && has) pi.setActiveTools(cur.filter((n) => n !== SEND_FILE_TOOL));
+  };
+
   const persist = async (): Promise<void> => {
     // Sync the live state into cfg BEFORE saving: session_start rebuilds
     // TelegramState from cfg (restoreSentIds/restoreSeenIds) — without this
@@ -111,6 +138,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       cfg.seenUpdateIds = state.seenIds();
     }
     await saveConfig(cfg, CFG);
+    syncToolVisibility(); // the visibility gate follows the persisted config
   };
 
   const ui = (text: string, level: "info" | "warning" | "error" = "info"): void => {
@@ -193,8 +221,52 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // dispatched, before pi's agent_start.
       onPromptAccepted: () => safeCall(() => currentMirror?.onPromptAccepted()),
       onDraftStopped: (draftId: number) => safeCall(() => currentMirror?.onDraftStopped(draftId)),
+      onPreflightAbort: () => safeCall(() => currentMirror?.cancelEarlyDraft()),
+      // The prompt queue (event-driven): isFinalizing() is polled by the bridge
+      // (a prompt that arrives while m1→m2→m3 is in flight queues instead of
+      // racing it); whenFinalized() resolves once the finalize has fully
+      // delivered — NEVER whenSettled(), which onAgentStart() would replace
+      // with the next run's settlement promise.
+      isFinalizing: () => currentMirror?.isFinalizing() ?? false,
+      whenFinalized: () => currentMirror?.whenFinalized() ?? Promise.resolve(),
+      // Inbound media: pre-check the size (Telegram's 20 MB bot download
+      // cap), resolve the file_id to a path, download the bytes, and persist
+      // the file (mode 0600) — the bridge turns the path/mimeType/base64 into
+      // the literal attachment lines + optional image parts.
+      downloadAttachment: async (item: InboundMediaItem, chatId: number) => {
+        if (item.fileSize !== undefined && item.fileSize > TG_MAX_DOWNLOAD_BYTES)
+          throw new Error("exceeds Telegram's 20 MB bot download limit");
+        const f = await client!.getFile(item.fileId);
+        if (!f.file_path) throw new Error("Telegram did not return a file_path (file may exceed the 20 MB bot download limit)");
+        const bytes = await client!.downloadFile(f.file_path);
+        return saveInboundAttachment(getTempDir(), chatId, item.messageId, bytes, item);
+      },
     };
+    // A stale bridge/collector must never dispatch — dispose them before the
+    // new instance replaces them (cancels the queue, the fallback timer, any
+    // pending drain, and the open coalescing batches).
+    bridge?.dispose();
+    mediaCollector?.dispose();
     bridge = new SessionBridge(deps);
+    // Inbound media coalescer: the per-chat 1.5 s rolling window that merges
+    // a multi-file upload into ONE prompt. Real (unref'd) timers — a pending
+    // batch must never hold the process open.
+    // The generation's bridge is captured in the closure: a stale collector
+    // (e.g. one that outlived a torn-down generation) can never dispatch
+    // into a newer generation's bridge.
+    const generationBridge = bridge;
+    mediaCollector = new InboundMediaCollector({
+      setTimer: (fn, ms) => {
+        const t = setTimeout(fn, ms);
+        t.unref?.(); // don't hold the process open if pi exits mid-upload
+        return t;
+      },
+      clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
+      // dispatch() never rejects (it catches and posts ⚠️ itself) — returning
+      // the promise is what lets flushChat() AWAIT the dispatch, so a
+      // follow-up text message lands after the batch (chronological order).
+      onFlush: (batch) => generationBridge.dispatch({ kind: "mediaBatchPrompt", ...batch }),
+    });
     if (!token) {
       ui("pi-tg: no bot token — run /tg:config <bot_token>", "warning");
       return gen;
@@ -314,9 +386,42 @@ export default function piTelegram(pi: ExtensionAPI): void {
       await out.send(action.chatId, `I didn’t understand that — send /help for the command list.`, { parseMode: null });
       return;
     }
-    if (action.kind === "prompt") {
-      await bridge.dispatch(action);
+    if (action.kind === "mediaPrompt") {
+      // Inbound media: hand it to the coalescer — standalone singles flush
+      // at 0 ms; album/overflow items wait for the 1.5 s rolling window.
+      // The standalone path RETURNS the dispatch promise — await it so a
+      // follow-up message can't overtake the file (chronological order).
+      await mediaCollector?.push(action.chatId, action.item);
       return;
+    }
+    if (action.kind === "stop") {
+      // /stop ALWAYS discards the pending media batch — it must never be
+      // flushed/dispatched right before the stop. Then: if the bridge has
+      // anything to stop (active run, preflight, manual compaction, queued
+      // prompts) the stop FORWARDS to the bridge — a queued prompt or an
+      // active run must not be left behind. Only an idle bridge with nothing
+      // queued gets the early "Cleared" reply.
+      const clearedMedia = mediaCollector?.clearChat(action.chatId) ?? false;
+      const bridgeHasWork =
+        !piAdapter?.isIdle() ||
+        bridge.isCompacting() ||
+        bridge.hasPendingPrompts() ||
+        bridge.isPreflightInFlight();
+      if (!bridgeHasWork && clearedMedia) {
+        await out.send(action.chatId, "⏹️ Cleared queued message(s).");
+        return;
+      }
+      // Otherwise the stop falls through to the common path (encodeInternal →
+      // the bridge) without any flushChat — the pending batch stays dropped.
+    } else if ("chatId" in action) {
+      // A media batch may be open in the coalescing window — flush it and
+      // AWAIT the dispatch so the batch lands BEFORE this message
+      // (chronological order: the files arrived first).
+      await mediaCollector?.flushChat(action.chatId);
+      if (action.kind === "prompt") {
+        await bridge.dispatch(action);
+        return;
+      }
     }
     const encoded = encodeInternal(action);
     if (encoded === null) return;
@@ -517,6 +622,8 @@ export default function piTelegram(pi: ExtensionAPI): void {
     const old = pollPromise;
     stopping = true;
     pollAbort?.abort(); // end the old in-flight long poll at once
+    bridge?.dispose(); // a stale bridge must never dispatch — before the old poller settles
+    mediaCollector?.dispose(); // drop any open coalescing batches (stale generation)
     if (old) await old.catch(() => {});
     // A session replacement can happen while we were waiting above — in that
     // case this handler's ctx is stale and must not be used any more.
@@ -558,6 +665,13 @@ export default function piTelegram(pi: ExtensionAPI): void {
     cfg.ownerId = undefined;
     cfg.ownerChatId = undefined;
     ownerChatId = undefined; // Mirror must stop posting to the stale chat
+    // Drop any open coalescing batches — an album that arrived < 1.5 s before
+    // this unpair must never flush now (the owner is gone; the batch would
+    // dispatch into an unpaired session). Use clearAll(), NOT dispose(): the
+    // /tg:unpair handler deliberately keeps the live pollLoop + mediaCollector
+    // alive waiting for a new /start — the collector must remain usable after
+    // re-pairing.
+    mediaCollector?.clearAll();
     // sentMessageIds are CHAT-scoped (message_id is per-chat; "Clear chat"
     // deletes them against the current chatId). The chat is going away, so drop
     // the ids — reset the LIVE tracker too, since persist() re-syncs
@@ -570,6 +684,45 @@ export default function piTelegram(pi: ExtensionAPI): void {
     if (!ctxIsAlive(ctx)) return; // session replaced while persisting
     ctx.ui.notify("pi-tg: unpaired. Bot is silent until a new account presses /start (/tg:pair shows the QR).", "info");
   }
+
+  // ── the outbound file tool (pi_tg_send_file) ──
+  // Registered unconditionally — its visibility is gated at runtime by
+  // syncToolVisibility() (paired && level !== "mute"). execute() NEVER fails
+  // the LLM call: a skipped/invalid file logs a ⚠️ warning that lands in the
+  // mirror's m1; the file is only staged (and delivered as m3 at finalize)
+  // when it is valid. The response is deliberately bare — the user sees the
+  // attachment in Telegram, not in the tool result.
+  if (typeof pi.registerTool === "function")
+    pi.registerTool({
+      name: "pi_tg_send_file",
+      label: "Pi-Tg: Send File to Telegram",
+      description: "Attach one or more local files (screenshots, images, archives, reports) to send to the user in Telegram.",
+      promptSnippet: "Send local files or screenshots to the user in Telegram",
+      promptGuidelines: ["When the user asks to receive or view generated files, images, or screenshots, call pi_tg_send_file with their local paths."],
+      parameters: {
+        type: "object",
+        properties: {
+          paths: { type: "array", items: { type: "string" }, minItems: 1, description: "Local file paths (absolute or relative to cwd)." },
+        },
+        required: ["paths"],
+      } as unknown as Parameters<ExtensionAPI["registerTool"]>[0]["parameters"],
+      execute: async (_toolCallId, params, _signal, _onUpdate, toolCtx) => {
+        const cwd = toolCtx?.cwd || sessionCtx?.cwd || cmdCtx?.cwd || process.cwd();
+        const paths = (params as { paths?: unknown }).paths;
+        if (Array.isArray(paths)) {
+          for (const p of paths) {
+            if (typeof p !== "string" || !p.trim()) {
+              currentMirror?.warnFileSkipped(String(p ?? ""), "empty path");
+              continue;
+            }
+            const r = stageLocalFile(p, cwd, cfg.maxFileBytes);
+            if (r.ok) currentMirror?.stageFile(r.file, r.resolvedPath);
+            else currentMirror?.warnFileSkipped(r.displayPath, r.reason);
+          }
+        }
+        return { content: [{ type: "text", text: "Queued for Telegram delivery." }], details: {} };
+      },
+    });
 
   // One entry per command in pi's `/` completion list (see pi extensions docs).
   // `tg:config` / `tg:pair` use colon names the same way skills use /skill:name.
@@ -630,6 +783,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
     autoCompactLane = undefined; // the old instance's lane choice is stale
     qrAbort = undefined; // the old instance's pairing selector is gone — never abort it
     cfg = loadConfig(CFG);
+    syncToolVisibility(); // the visibility gate follows the freshly loaded config
     state = new TelegramState(cfg.lastOffset ?? 0);
     state.restoreSentIds(cfg.sentMessageIds ?? []);
     state.restoreSeenIds(cfg.seenUpdateIds ?? [], cfg.lastOffset ?? 0);
@@ -654,6 +808,8 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // the loop backs off and retries instead of dying.
       stopping = true;
       pollAbort?.abort();
+      bridge?.dispose(); // a stale bridge must never dispatch
+      mediaCollector?.dispose(); // drop any open coalescing batches (stale generation)
       // Unpaired: drain any backlog that piled up while the bot was offline so
       // it doesn't spam one "not paired" reply per stale message on startup.
       // (A /start pressed while offline is skipped too — the user re-presses it.)
@@ -693,11 +849,14 @@ export default function piTelegram(pi: ExtensionAPI): void {
     stopping = true;
     pollAbort?.abort(); // end the in-flight long poll at once (no 50 s wait)
     dialogs?.cancelAll(); // stamp + release any pending dialogs (their TUI twins die with the runner)
+    bridge?.dispose(); // cancel any queued prompts + the pending drain — polling is over
+    mediaCollector?.dispose(); // drop any open coalescing batches + cancel their timers
   });
 
   // ── mirror events ──
 
   pi.on("agent_start", () => {
+    safeCall(() => bridge?.onAgentStart());
     safeCall(() => currentMirror?.onAgentStart());
   });
   pi.on("agent_end", (event) => {
@@ -709,6 +868,9 @@ export default function piTelegram(pi: ExtensionAPI): void {
     // right after this and carries the log over; the mirror's grace timer
     // persists an error log only if no continuation arrives.
     safe(currentMirror?.onAgentSettled());
+    // A settlement before the run actually started (preflight failure) must
+    // not leave the bridge's queue hanging — release its starting-run gap.
+    safeCall(() => bridge?.onAgentSettled());
   });
   pi.on("message_start", (event) => {
     safeCall(() => currentMirror?.onAssistantStart(event.message as unknown as MirrorMessage));

@@ -1,6 +1,7 @@
-import type { TelegramPi, PiModelInfo, PiSessionInfo, PiContextUsage } from "../src/session-bridge.ts";
+import type { TelegramPi, PiModelInfo, PiSessionInfo, PiContextUsage, PiImageInput } from "../src/session-bridge.ts";
 import type { PiModel, PiThinkingLevel } from "../src/thinking.ts";
 import { blocksToPlainText, type TgBlock } from "../src/rich-blocks.ts";
+import type { OutFile } from "../src/files.ts";
 
 export interface FakePiOptions {
   cwd?: string;
@@ -22,7 +23,7 @@ export interface FakePiOptions {
 
 export class FakePi {
   readonly opts: FakePiOptions;
-  readonly sentPrompts: { text: string; deliverAs: "now" | "steer" }[] = [];
+  readonly sentPrompts: { text: string; deliverAs: "now" | "steer"; images?: PiImageInput[]; expandPromptTemplates?: boolean }[] = [];
   abortCalls = 0;
   newSessionCalls = 0;
   switchSessions: string[] = [];
@@ -55,7 +56,13 @@ export class FakePi {
         self.abortCalls++;
         self.opts.busy = false;
       },
-      sendPrompt: (text, deliverAs) => self.sentPrompts.push({ text, deliverAs }),
+      sendPrompt: (text, deliverAs, opts) =>
+        self.sentPrompts.push({
+          text,
+          deliverAs,
+          ...(opts?.images && opts.images.length > 0 ? { images: opts.images } : {}),
+          ...(opts?.expandPromptTemplates !== undefined ? { expandPromptTemplates: opts.expandPromptTemplates } : {}),
+        }),
       newSession: () => self.newSessionCalls++,
       switchSession: (path) => self.switchSessions.push(path),
       waitForIdle: async () => {
@@ -100,12 +107,14 @@ export class FakePi {
 }
 
 export interface FakeOutCall {
-  kind: "send" | "edit" | "delete" | "sendRich" | "sendDraft" | "editRich";
+  kind: "send" | "edit" | "delete" | "sendRich" | "sendDraft" | "editRich" | "sendFileBatch" | "sendChatAction";
   chatId: number;
   messageId?: number;
   text?: string;
   blocks?: TgBlock[];
-  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean };
+  files?: OutFile[];
+  action?: "upload_document";
+  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean; maxFileBytes?: number };
   draftId?: number;
   canStop?: boolean;
   keepOnStop?: boolean;
@@ -120,6 +129,12 @@ export class FakeOut {
   sendRichAttempts = 0;
   /** Per-attempt failures (wins over sendRichFailsWith). */
   sendRichFailScript?: (attempt: number) => Error | undefined;
+  /** Per-attempt failures for sendFileBatch (wins over sendFileBatchFailsWith). */
+  sendFileBatchFailScript?: (attempt: number, batch: OutFile[]) => Error | undefined;
+  sendFileBatchAttempts = 0;
+  sendFileBatchFailsWith: Error | undefined;
+  /** Fail sendChatAction (the m3 heartbeat) — the mirror must swallow. */
+  sendChatActionFailsWith: Error | undefined;
 
   send = async (chatId: number, text: string, opts?: FakeOutCall["opts"]): Promise<number | undefined> => {
     if (this.sendFailsWith) throw this.sendFailsWith;
@@ -149,6 +164,19 @@ export class FakeOut {
   };
   sendDraft = async (chatId: number, draftId: number, blocks: TgBlock[], canStop?: boolean, keepOnStop?: boolean): Promise<boolean> => {
     this.calls.push({ kind: "sendDraft", chatId, blocks, text: blocksToPlainText(blocks), draftId, canStop, keepOnStop });
+    return true;
+  };
+  sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<number[]> => {
+    const attempt = this.sendFileBatchAttempts++;
+    const err = this.sendFileBatchFailScript ? this.sendFileBatchFailScript(attempt, batch) : this.sendFileBatchFailsWith;
+    if (err) throw err;
+    const ids = batch.map(() => this.nextMessageId++);
+    this.calls.push({ kind: "sendFileBatch", chatId, files: batch, opts });
+    return ids;
+  };
+  sendChatAction = async (chatId: number, action: "upload_document"): Promise<boolean> => {
+    if (this.sendChatActionFailsWith) throw this.sendChatActionFailsWith;
+    this.calls.push({ kind: "sendChatAction", chatId, action });
     return true;
   };
 }

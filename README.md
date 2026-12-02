@@ -1,13 +1,9 @@
 <p align="center">
-  <a href="https://github.com/earendil-works/pi">
-    <img alt="Pi" src="docs/images/pi_logo.svg" width="120" align="middle">
-  </a>
+  <a href="https://github.com/earendil-works/pi"><img alt="Pi" src="docs/images/pi_logo.svg" width="90" align="middle"></a>
   &nbsp;
   <b>+</b>
   &nbsp;
-  <a href="https://github.com/DrKLO/Telegram">
-    <img alt="Telegram" src="docs/images/tg_logo.svg" width="128" align="middle">
-  </a>
+  <a href="https://github.com/DrKLO/Telegram"><img alt="Telegram" src="docs/images/tg_logo.svg" width="94" align="middle"></a>
 </p>
 
 <h1 align="center">
@@ -15,118 +11,118 @@
 </h1>
 
 <p align="center">
-  <em>A fast, lightweight Telegram extension for Pi Coding Agent</em>
+  <em>A fast, lightweight, full-featured Telegram extension for Pi Coding Agent</em>
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@s8k/pi-tg">
-    <img src="https://img.shields.io/npm/v/@s8k/pi-tg" alt="npm version" />
-  </a>
-  <a href="https://github.com/s8k/pi-tg/releases/latest">
-    <img src="https://img.shields.io/github/v/release/s8k/pi-tg" alt="release" />
-  </a>
-  <a href="https://github.com/s8k/pi-tg/blob/main/LICENSE">
-    <img src="https://img.shields.io/npm/l/@s8k/pi-tg" alt="license" />
-  </a>
+  <a href="https://www.npmjs.com/package/@s8k/pi-tg"><img src="https://img.shields.io/npm/v/@s8k/pi-tg" alt="npm version" /></a>
+  <a href="https://github.com/s8k/pi-tg/releases/latest"><img src="https://img.shields.io/github/v/release/s8k/pi-tg" alt="release" /></a>
+  <a href="https://github.com/s8k/pi-tg/blob/main/LICENSE"><img src="https://img.shields.io/npm/l/@s8k/pi-tg" alt="license" /></a>
 </p>
-
-Drive your local **Pi Coding Agent** from your phone. `pi-tg` is a Pi harness extension that bridges the live TUI session to Telegram
-via Bot API long polling — phone and terminal become co-clients of the same
-live session. No cloud relay; your code never leaves your machine.
-
-```
-Pi Coding Agent ⇄ Pi-Tg (extension) ⇄ Telegram Bot API ⇄ Telegram (phone)
-```
 
 <p align="center">
   <a href="https://github.com/user-attachments/assets/c1478d38-dba6-4c19-a6d1-f7e1947d8186">
-    <img src="https://raw.githubusercontent.com/s8k/pi-tg/refs/heads/main/docs/images/Pi_Coding_Agent-Telegram_Desktop-Telegram_Phone.webp" alt="Demo: Pi Coding Agent &amp; Telegram (Desktop) &amp; Telegram (Phone)" />
+    <img src="docs/images/Pi_Coding_Agent-Telegram_Desktop-Telegram_Phone.webp" alt="Demo: Pi Coding Agent &amp; Telegram (Desktop) &amp; Telegram (Phone)" />
   </a>
 </p>
 
-**What you get:**
+Drive your local **Pi Coding Agent** session from your phone — no cloud relay, your code never leaves your machine:
 
-- Your phone drives the live Pi session — free text is a prompt, the agent works in your terminal
-- One **live draft** message streams the answer with native formatting, tool status, and a **Stop** button
-- A small command set for sessions, models, thinking, and output level
-- Terminal dialogs (selectors, confirms, inputs) mirrored to your chat as buttons
+- **Live streaming answers** — rich formatting (tables, collapsible code blocks, tool progress) and a native **Stop** button
+- **Images & files both ways** — send photos, documents, or multi-file albums to Pi; receive screenshots, reports, and archives back
+- **Session & model control** — switch sessions, models, thinking levels, output verbosity, or compact context remotely
+- **Run any Pi command** — searchable picker for skills, prompt templates, MCP, and extensions
+- **Terminal dialogs on your phone** — answer confirms, selectors, and text prompts right from the chat
 
-## Requirements
+<p align="center">
+  <img alt="Pi-Tg architecture: Pi Coding Agent and Pi-Tg run locally on your machine and connect directly via outbound HTTPS long polling to your Telegram Bot and devices — no open ports, no cloud relay" src="docs/images/architecture.svg" />
+</p>
 
-- Node ≥ 24.21 (native TS type-stripping for `node --test`; dev on Node 26)
-- Pi ≥ 0.84 (TUI running)
-- A Telegram bot token (free: @BotFather → `/newbot`)
+## Quick Start
 
-## Setup
+Requires **Node ≥ 22.19** and **Pi ≥ 0.84**.
 
-### Create Telegram bot (one-time)
+1. **Create a Telegram bot** *(one-time)*
+   - Open **@BotFather** in Telegram → send `/newbot` → pick a name and a username ending in `bot`.
+   - Copy the **API Token** (`123456789:AAHr2jn7PgBw…`) — treat it like a password.
+   - *(Optional, recommended)* While in **@BotFather**, enable **Inline mode** to unlock the [Pi commands picker](#running-other-pi-commands): `/mybots` → select your bot → *Bot Settings* → *Inline mode* → *Turn On*.
 
-1. Telegram: open **@BotFather** → `/newbot`
-2. Pick a name and a username ending in `bot`
-3. Copy the **API token** (`123456789:AAH…`) — this is the `<bot_token>` below; treat it like a password
-4. *(optional)* Unlock the Pi commands picker — one-time setup, see [Pi commands picker](#pi-commands-picker) below
+2. **Install the extension**
+   ```bash
+   pi install npm:@s8k/pi-tg
+   ```
+   Start `pi` — the extension loads automatically.
 
-### Install from npm
+   <details>
+   <summary>Install from the source instead</summary>
 
-1. `pi install npm:@s8k/pi-tg`
-2. Start Pi - the extension loads automatically
-3. In the TUI: `/tg:config <bot_token>`
-4. `/tg:pair` → a pairing selector appears: instructions, a clickable link, and the QR
-5. Phone: open the link or scan the QR → open the bot → `/start` → ✅ paired.
-   From now on only your Telegram User ID is served.
-   The selector closes the moment you pair — or press `Esc` / choose **Cancel**
-   to dismiss it early.
+   ```bash
+   git clone https://github.com/s8k/pi-tg.git
+   cd pi-tg && npm install
+   pi -e /path/to/pi-tg/index.ts
+   ```
+
+   </details>
+
+3. **Connect & pair**
+   - In the Pi terminal, save your Telegram bot API Token: `/tg:config 123456789:AAHr2jn7PgBw…`
+   - Open the pairing screen: `/tg:pair`
+   - Scan the QR code (or open the link) on your phone and press **Start** (`/start`) in Telegram → ✅ paired. From now on, only your Telegram account is served.
 
 <p align="center">
   <a href="https://github.com/user-attachments/assets/52930e84-aee0-40e0-b69e-c5d8e9eb051e">
-    <img src="https://raw.githubusercontent.com/s8k/pi-tg/refs/heads/main/docs/images/Pairing_Pi_Coding_Agent_To_Telegram.webp" alt="Pairing Pi Coding Agent with Telegram" />
+    <img src="docs/images/Pairing_Pi_Coding_Agent_To_Telegram.webp" alt="Pairing Pi Coding Agent with Telegram" />
   </a>
 </p>
 
-### Install from source (development)
+## Features & Guide
 
-1. `git clone https://github.com/s8k/pi-tg.git`
-2. `npm install` in the repo
-3. Start Pi with the extension: `pi -e /path/to/pi-tg/index.ts`
-4. Continue with `/tg:config <bot_token>` and `/tg:pair` as above.
+### Chatting, Live Drafts & Output Levels
 
-## How it works
+- **Phone + terminal together:** `pi-tg` runs inside your live Pi terminal session. Keep the terminal open while driving from Telegram; close Pi and the bot goes silent.
+- **Streaming responses:** Send any text message as a prompt. While the agent works, one **live draft** streams the answer with native tables, code blocks, tool status lines, and a **Stop** button to abort the turn.
+- **Output levels:** Choose how much Pi sends to Telegram at any time:
+  - `/level_full` *(default)* — tool progress + final answer
+  - `/level_minimal` — visible text only (no tool calls or thinking)
+  - `/level_mute` — no agent output (bot commands still work)
 
-- The extension runs **inside** the live Pi process — the TUI is the brain:
-  keep the terminal open, close it and the bot goes silent.
-- A long-poll loop reads Telegram updates; only the paired owner is served.
-- Free text is delivered as agent prompts.
-- Session controls (`/new`, `/sessions`, `/stop`, …) execute through Pi’s own
-  command context, so they behave exactly like typing them in the terminal.
-- While the agent works you get one **live rich draft** (native Telegram
-  rendering): the streaming answer with native tables / code blocks / collapsed
-  `<details>` for long code, tool status lines in its footer (`⚙ bash: … ✔`),
-  and a native **Stop** button. The draft is refreshed every 1.5 s and
-  heartbeated every 17 s (it is ephemeral — Telegram auto-hides it ~30 s after
-  the last refresh).
-- The final answer is a rich message; long answers are chunked at block
-  boundaries with a `(continued)` marker, and if Telegram rejects a rich send
-  the answer is re-sent as plain text.
+### Sending & Receiving Images and Files
 
-## Pi Coding Agent commands
+- **Sending media to Pi:** Send a photo, document (`.pdf`, `.xlsx`, `.docx`, `.json`, `.md`, code, archives, …), video, audio, voice message, or GIF, with or without a caption. Captions are used verbatim as your prompt and are never parsed as `/` commands.
+  - **Multi-file uploads:** Send an album — even more than 10 files at once — and `pi-tg` automatically groups them into a single prompt.
+  - **Original vs. compressed images:** Standard Telegram photos are re-encoded as lossy JPEGs — send an image as a file/document (*"Send without compression"*) when Pi needs the exact original bytes. Photos and raster-image documents (`JPEG`/`PNG`/`GIF`/`WebP`) are passed directly to vision models as well as saved locally for Pi's file tools.
+  - **Size limit:** The Telegram Bot API caps bot downloads at **20 MB** per file — larger files are skipped with a `⚠️` warning without blocking the rest of your upload.
+- **Receiving files from Pi:** Ask Pi to send you screenshots, generated images, archives, or reports — it sends local files back to your chat as unmodified Telegram **documents** (up to **50 MB** per file — the standard Telegram Bot API upload limit, adjustable via `maxFileBytes`; active whenever paired and not in `mute` mode).
 
-| Command | Action |
-|---|---|
-| `/tg:config <bot_token>` | save bot token, restart poller |
-| `/tg:pair` | show the pairing selector (instructions + link + QR; `Esc`/Cancel to dismiss, auto-closes on pair) |
-| `/tg:unpair` | unpair the phone (the bot ignores messages again until you send `/start`) |
+### Running Other Pi Commands
 
-All three appear in the TUI’s `/` completion list (type `/tg` and Tab).
-`/tg` itself is reserved for pi-tg’s internal poller → TUI dispatch — typing
-it by hand just says so.
+Run any command in your active session — Pi built-ins, extension commands, prompt templates, and skills — without typing it by hand:
 
-## Telegram Bot commands
+1. Open `/help` and tap **⌨️ Other Pi commands** (or type `@your_bot /` in the chat input).
+2. Type to filter the searchable list (tagged `[ext]`, `[tpl]`, `[skill]`) and tap a command to run it immediately.
+3. **Passing arguments:** keep typing after the command name (e.g. `/mcp login acme`) and tap the entry.
+
+> **Note:** Requires **Inline mode** enabled once in `@BotFather` (`/mybots` → *Bot Settings* → *Inline mode* → *Turn On*). If you skip it, nothing breaks — the `⌨️` button simply stays hidden on `/help` and all other `pi-tg` features work normally. Terminal-only UI commands (`/tree`, `/login`, …) stay in the terminal and explain why if triggered from Telegram.
+
+### Answering Terminal Prompts on Your Phone
+
+When Pi or another extension asks you something in the terminal, the prompt is mirrored to your Telegram chat at the same time:
+
+- **Selections & confirmations** → inline buttons (plus **✖ Cancel**); lists with more than 20 options become a numbered list you can answer by sending a number.
+- **Text inputs** → reply to the message (or simply send a plain message) with your answer.
+- **First answer wins:** tap on your phone and the terminal dialog closes automatically; answer on your keyboard and the Telegram message updates to show it was answered in the terminal.
+
+*(Set `"mirrorDialogs": false` in config to disable mirroring; `/level_mute` also suppresses mirrored dialogs.)*
+
+## Commands
+
+### In Telegram
 
 | Command | Action |
 |---|---|
 | free text | Send a prompt |
 | `/start` | Pair the bot; shows a status summary + command list |
-| `/status` | Session, dir, model, thinking, context usage, message count, session cost (paid models), busy state, GPU temp/util/memory (NVIDIA, if available) |
+| `/status` | Session, dir, git branch, model, thinking, context usage, session tokens & cost (paid models), message count, busy state, GPU temp/util/memory (NVIDIA, if available), CPU & RAM |
 | `/stop` | Stop the current turn |
 | `/new` | New session (confirm; the old one stays in the list) |
 | `/sessions` | List recent sessions (≤ 20) with buttons; tap one to switch (confirm if `askClearOnSwitch`) |
@@ -141,126 +137,53 @@ it by hand just says so.
 | `/kill` | Confirm → graceful TUI shutdown |
 | `/help` | Bot command list + ⌨️ button to browse, search, and run other Pi commands |
 
-Row order matches the Telegram `/` command menu (self-healing on every
-poller start); `/start` is handled but deliberately not listed. Menu
-internals: [docs/development.md](docs/development.md#bot-command-menu).
+### In the Pi Terminal
 
-## Pi commands picker
+| Command | Action |
+|---|---|
+| `/tg:config <bot_token>` | Save bot token and restart poller |
+| `/tg:pair` | Show the pairing screen (instructions + link + QR; `Esc`/Cancel to dismiss, auto-closes on pair) |
+| `/tg:unpair` | Unpair the phone (the bot ignores messages until a new `/start`) |
 
-Run any command in this session from your phone, without typing it.
-
-**How to use:**
-1. Open the **/help** card and press the **⌨️ Other Pi commands** button
-   (or type `@bot /` in the chat input yourself).
-2. A searchable list of the session's commands opens — Pi built-ins,
-   extension commands, prompt templates and skills (tagged `[ext]`,
-   `[tpl]`, `[skill]`).
-3. Type to filter, tap a command — it is sent to the chat and runs
-   immediately.
-
-**Passing arguments:** keep typing after the command name (e.g. `/mcp
-login acme`) and tap the entry — the command runs with your arguments.
-
-**Notes:**
-- A few terminal-only commands (`/tree`, `/login`, …) are not in the
-  list — they only work in the Pi terminal. Typing one there shows an
-  explanation.
-- **One-time setup:** enable **Inline mode** for your bot — @BotFather →
-  `/mybots` → *Bot Settings* → *Inline mode* → Turn On. That's the
-  only step; the ⌨️ button works right after.
-- If you skip it, nothing breaks: the ⌨️ button simply won't appear on
-  the /help card (a note in its place explains why), and `pi-tg` mentions
-  it in the terminal when you pair or run `/tg:config`. All other `pi-tg`
-  features work normally without it.
+All three appear in Pi's `/` completion list (type `/tg` and press `Tab`).
 
 ## Configuration
 
-File: `~/.pi/agent/pi-tg.json` (atomic writes; created on first `/tg:config`).
-Env `PI_TELEGRAM_BOT_TOKEN` overrides the stored token.
+Config file: `~/.pi/agent/pi-tg.json` (created automatically on first `/tg:config`).  
+Environment variable `PI_TELEGRAM_BOT_TOKEN` overrides the stored token.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `botToken` | — | Bot API token (stored base64-encoded) |
+| `botToken` | — | Bot API Token (stored base64-encoded) |
 | `ownerId` | — | Telegram user ID allowed to drive the bot |
-| `streamEditMs` | `1500` | throttle for rich-draft updates |
-| `askClearOnSwitch` | `true` | ask “clear?” when switching sessions |
-| `level` | `"full"` | agent output level: `mute` / `minimal` / `full` (set from the phone) |
-| `maxSessionList` | `20` | `/sessions` list cap |
-| `draftHeartbeatMs` | `17000` | rich-draft re-send cadence in ms (5000..25000, else default) |
-| `errorSettleMs` | `5000` | grace before an error-ended run’s work log is posted as its own “⚠️ error” message |
-| `codeFoldLines` | `25` | code fences longer than N lines collapse into a closed `<details>` (5..500, else default) |
-| `mirrorDialogs` | `true` | mirror other extensions’ TUI dialogs to the chat (see below) |
+| `level` | `"full"` | Agent output level: `mute` / `minimal` / `full` (settable from Telegram) |
+| `mirrorDialogs` | `true` | Mirror terminal prompts/dialogs to the Telegram chat |
+| `askClearOnSwitch` | `true` | Ask to clear Telegram chat messages when switching sessions |
+| `maxFileBytes` | `52428800` (50 MB) | Max outbound file size per attachment (1 MB–2000 MB) |
+| `codeFoldLines` | `25` | Collapse code blocks longer than N lines into `<details>` (5–500) |
+| `maxSessionList` | `20` | Max sessions shown in `/sessions` (5–50) |
+| `streamEditMs` | `1500` | Minimum interval (ms) between live-draft updates |
+| `draftHeartbeatMs` | `17000` | Live-draft keepalive interval in ms (5000–25000) |
+| `errorSettleMs` | `5000` | Grace window (ms) before posting an error-ended turn's log |
 
-Internal state fields (`ownerChatId`, `sentMessageIds`, `lastOffset`,
-`seenUpdateIds`) manage polling, dedupe, and replay safety — details in
-[docs/development.md](docs/development.md#internal-config-fields). Note:
-after a Pi restart the bot stays silent until you send any message.
-
-## Dialog mirroring
-
-When another extension asks you something in the terminal — `ctx.ui.select`,
-`ctx.ui.confirm`, `ctx.ui.input` or `ctx.ui.editor` — the question is mirrored
-to the chat at the same time:
-
-- **select / confirm** → inline buttons (one per option, plus ✖ Cancel);
-  more than 20 options → a numbered list, answer by replying with the number.
-- **input / editor** → “reply to this message with your answer” (a plain
-  message that misses the reply-to still lands on the oldest pending
-  input/editor dialog — so you can just type your answer).
-- **numbered selects** → a bare number reply works even if it misses the
-  reply-to (free text is not a valid numbered answer and stays a prompt).
-- **live draft pause:** if a dialog appears while the agent is streaming, the
-  draft is finalized first as a persistent segment ending in
-  `⏸️ Paused — answer the dialog below`; after you answer, the draft
-  re-spawns below it in chronological order.
-
-**First answer wins:**
-
-- tap the phone → the terminal dialog dismisses itself and the message is
-  stamped `✔️ <title>: answered: …`;
-- press a key in the terminal → the message is stamped
-  `💻 <title>: answered in the terminal`.
-
-Caveats: `ctx.ui.custom` (arbitrary terminal UI) is terminal-only. `editor`
-has no programmatic dismiss in Pi — if the phone answers first, the terminal
-editor stays open until Esc (its late result is discarded). Dialogs follow
-the output level (`mute` suppresses them); `"mirrorDialogs": false` in the
-config file turns mirroring off entirely.
-
-## Security model
+## Security
 
 - **Owner-only:** every update from any other user gets a “not authorized” reply and is dropped.
 - **Local only:** the bot talks to *your* machine via long polling — no server, no webhook.
-- The token lives only in your local config file.
+- The token lives only in your local config file (or `PI_TELEGRAM_BOT_TOKEN`).
 - `/kill` requires an explicit confirm tap.
-- The bot can only trigger the fixed command set above — no arbitrary input.
+
+## Troubleshooting & Known Limitations
+
+- **Bot not responding** — `pi-tg` runs inside the Pi terminal: if Pi is closed, polling stops. Reopen Pi and the bot resumes.
+- **Bot is silent right after restarting Pi** — expected; send any message in Telegram and it starts replying again.
+- **Wrong user paired / “not authorized”** — run `/tg:unpair` in the Pi terminal, then `/tg:pair` and `/start` again.
+- **Telegram rate limits** — handled automatically (429 backoff and retry).
+- **Known limitations:**
+  - Single owner in a private chat only (no group chats).
+  - **Inbound files (Telegram → Pi):** photos, documents, video, audio, voice, and GIFs up to **20 MB** per file (Telegram Bot API download limit; larger files are skipped with a `⚠️` warning). Stickers and other media types are ignored.
+  - **Outbound files (Pi → Telegram):** up to **50 MB** per file by default (Telegram Bot API upload limit; adjustable via `maxFileBytes`).
 
 ## Development
 
-```bash
-npx tsc --noEmit            # type gate (strict, erasable-TS)
-node --test                 # all tests (node:test, .ts run natively)
-```
-
-Module layout, the pi-import boundary rule, the bot-menu internals, and the
-internal config fields are documented in
-[docs/development.md](docs/development.md).
-
-## Troubleshooting
-
-- **Bot not responding** — the TUI is the brain: if the terminal is closed,
-  polling stopped. Reopen Pi and the bot resumes.
-- **After restarting Pi the bot is silent** — expected; it starts replying
-  when you send any message.
-- **Wrong user paired / “not authorized”** — `/tg:unpair` in the TUI, then
-  `/tg:pair` and `/start` again.
-- **Telegram rate limits** — the bot backs off automatically on 429; no
-  action needed.
-
-## Known limitations (v1)
-
-- One owner; private chats only (no groups).
-- Text in, text out (no image/file input).
-- No answer-callbacks — Telegram’s spinner dismisses itself.
-- Session card omits the first-prompt snippet (it appears in `/sessions` lists).
-- Polling stops when the TUI closes (by design).
+Architecture, protocol internals, module boundaries, internal state fields, and test commands are documented in [docs/development.md](docs/development.md).

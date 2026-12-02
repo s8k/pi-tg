@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Mirror, type MirrorMessage } from "../src/mirror.ts";
-import { type TgBlock } from "../src/rich-blocks.ts";
+import type { TgBlock } from "../src/rich-blocks.ts";
 import { makeMirrorDeps, tick } from "./mirror-helpers.ts";
 
 type H = ReturnType<typeof makeMirrorDeps>;
@@ -174,6 +174,52 @@ test("no move for an error-end run — the draft carries retry-carryover semanti
 // after the turn; agent_end fires only after the continuation) — NO new
 // agent_start comes. Without a re-arm the continuation is invisible in
 // Telegram: no draft, no final message, while the TUI shows it working.
+test("a continuation arriving at message_start is captured synchronously — not dropped behind the settle; its sends are serialized behind Segment 1's final messages", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  m.onAssistantStart(userMsg("initial"));
+  m.onAssistantStart(textMsg(""));
+  m.onAssistantUpdate(textMsg("first answer"));
+  // Park EVERY persistent send — Segment 1's m1 lands (not parked: it is pushed to releases[0]
+  // BEFORE the assert below), Segment 2's sends are chained behind Segment 1's finalize.
+  const releases: Array<() => void> = [];
+  const realSendRich = h.out.sendRich;
+  h.out.sendRich = async (chatId: number, blocks: TgBlock[], opts?: { disableNotification?: boolean }) => {
+    await new Promise<void>((r) => releases.push(r));
+    return realSendRich(chatId, blocks, opts);
+  };
+  const waitReleases = async (n: number): Promise<void> => {
+    for (let i = 0; i < 200 && releases.length < n; i++) await tick();
+    assert.ok(releases.length >= n, `expected ${n} parked sends, got ${releases.length}`);
+  };
+  void m.onAssistantEnd(textMsg("first answer", { stopReason: "stop" })); // finalize starts — m1 parks
+  await waitReleases(1);
+  // the steer is delivered while Segment 1's answer is still in flight — the
+  // mirror must re-arm synchronously and capture the continuation's messages
+  m.onAssistantStart(userMsg("queued"));
+  m.onAssistantStart(textMsg(""));
+  m.onAssistantUpdate(textMsg("second answer"));
+  void m.onAssistantEnd(textMsg("second answer", { stopReason: "stop" })); // chained behind Segment 1's finalize
+  await tick(); await tick(); await tick();
+  assert.equal(releases.length, 1, "Segment 2's sends are chained behind Segment 1's finalize — not sent yet");
+  releases[0]!(); // Segment 1's m1 lands → its m2 parks
+  await waitReleases(2);
+  releases[1]!(); // Segment 1's m2 lands → finally → Segment 2's finalize chains behind
+  await waitReleases(3); // Segment 2's m1 parks
+  assert.ok(releases[2] !== undefined);
+  releases[2]!(); // Segment 2's m1 lands → its m2 parks
+  await waitReleases(4);
+  releases[3]!(); // Segment 2's m2 lands → finally
+  await tick(); await tick();
+  const rich = h.out.calls.filter((c) => c.kind === "sendRich").map((c) => c.text ?? "");
+  assert.equal(rich.length, 4, "both segments post m1 + m2 — nothing dropped behind the settle");
+  assert.ok(rich[0]!.includes("Completed"), "Segment 1's m1 lands first");
+  assert.ok(rich[1]!.includes("first answer"), "Segment 1's m2 lands after its m1");
+  assert.ok(rich[2]!.includes("Completed"), "Segment 2's m1 lands after Segment 1's m2");
+  assert.ok(rich[3]!.includes("second answer"), "Segment 2's m2 lands after its m1");
+});
+
 test("a steer delivered AFTER a clean finalize → the continuation is re-armed: draft + final messages (no new agent_start)", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
   const m = new Mirror(h.deps);
@@ -202,6 +248,24 @@ test("a steer delivered AFTER a clean finalize → the continuation is re-armed:
   assert.ok((rich.at(-1)?.text ?? "").includes("second answer"), "m2 is the second answer");
   assert.ok(!(rich.at(-1)?.text ?? "").includes("first answer"), "no duplication of segment 1");
   assert.ok((draftCalls(h).at(-1)?.text ?? "").includes("second answer"), "the draft streamed the continuation");
+});
+
+test("a continuation arriving AFTER Segment 1 fully settled spawns the prefill spinner immediately (no draft held behind a nonexistent finalize)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  m.onAssistantStart(userMsg("initial"));
+  m.onAssistantStart(textMsg(""));
+  m.onAssistantUpdate(textMsg("first answer"));
+  await m.onAssistantEnd(textMsg("first answer", { stopReason: "stop" }));
+  await tick();
+  assert.equal(m.hasLiveDraft(), false, "no live draft after Segment 1");
+  const before = h.out.calls.length;
+  m.onAssistantStart(userMsg("queued")); // Segment 1 settled — finalizingCount is 0
+  await tick();
+  const ds = h.out.calls.slice(before).filter((c) => c.kind === "sendDraft");
+  assert.equal(ds.length, 1, "the continuation's spinner draft spawns immediately at message_start — not held until the first assistant event");
+  assert.equal(m.hasLiveDraft(), true);
 });
 
 test("re-arm WAITS for the previous segment's final messages — its draft must land AFTER them (a late m2 would clear the ephemeral draft)", async () => {

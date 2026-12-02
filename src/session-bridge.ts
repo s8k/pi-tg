@@ -15,6 +15,15 @@ import { mergeCommands, dispatchFor, actionForDecision, PICKER_BUTTON } from "./
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { OutFile, SavedAttachment } from "./files.ts";
+import type { InboundMediaItem } from "./inbound-media.ts";
+
+/** An image part of a user prompt (text + images sent together to Pi). */
+export interface PiImageInput {
+  type: "image";
+  data: string; // base64
+  mimeType: string;
+}
 
 /**
  * The running pi-tg version (package.json next to this module), for the
@@ -60,7 +69,14 @@ export interface TelegramPi {
   cwd: string;
   isIdle(): boolean;
   abort(): void;
-  sendPrompt(text: string, deliverAs: "now" | "steer"): void;
+  /**
+   * Send a user prompt to pi. `opts.images` rides along as image parts
+   * (content array); `opts.expandPromptTemplates: false` forces a LITERAL
+   * prompt (never expanded as a command/template) — required for captions
+   * and attachment-line prompts, which may start with `/`. Omitted →
+   * templates expand (plain text prompts).
+   */
+  sendPrompt(text: string, deliverAs: "now" | "steer", opts?: { images?: PiImageInput[]; expandPromptTemplates?: boolean }): void;
   newSession(): void; // triggers instance replacement
   switchSession(path: string): void; // triggers instance replacement
   waitForIdle(): Promise<void>;
@@ -136,6 +152,17 @@ export interface Out {
   editRich(chatId: number, messageId: number, blocks: TgBlock[], opts?: { replyMarkup?: unknown }): Promise<boolean>;
   /** Ephemeral draft (blocks-tier; `thinking` blocks are allowed here — never in persistent sends). The same draftId refreshes in place. keepOnStop keeps the draft when Stop is pressed. */
   sendDraft(chatId: number, draftId: number, blocks: TgBlock[], canStop?: boolean, keepOnStop?: boolean): Promise<boolean>;
+  /**
+   * Outbound attachments — ONE batch (1 file → sendDocument; 2..10 →
+   * sendMediaGroup). Records the sent message_ids in state and persists
+   * once (per batch call); returns the ids in send order. The mirror owns
+   * the batching/exclusion — this is transport, not policy. When maxFileBytes
+   * is provided the transport re-checks the cap per attempt (a file that grew
+   * past it since preflight throws FileAccessError — never streams it).
+   */
+  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<number[]>;
+  /** Short-lived chat-action heartbeat ("upload_document") — a no-op when unsupported. */
+  sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
 
 export interface BridgeDeps {
@@ -159,14 +186,45 @@ export interface BridgeDeps {
    */
   onPromptAccepted?: () => void;
   /**
+   * Inbound media download (ANY kind): pre-checks the 20 MB getFile cap,
+   * resolves the file_id via getFile + downloadFile, and persists the bytes
+   * (src/files.ts saveInboundAttachment). index.ts wires it to the Telegram
+   * client. Optional — a batch with no downloader reports a ⚠️ message.
+   */
+  downloadAttachment?(item: InboundMediaItem, chatId: number): Promise<SavedAttachment>;
+  /**
    * The user pressed the native Stop on the RUN'S draft (stopped_message_
    * generation's draft_id): the mirror arms its can_stop=false reset packet
    * so the next send to the (suppressed) draft id renders again. index.ts
    * wires it to the current mirror; optional (tests leave it unset).
    */
   onDraftStopped?: (draftId: number) => void;
+  /**
+   * The bridge aborted the run while its preflight was still in flight (before
+   * pi's agent_start): index.ts wires it to the current mirror — the mirror
+   * retires the T6 early draft (heartbeat + settlement promise) so no spinner
+   * leaks and waitForIdle/stampAfterIdle resolve. Called regardless of
+   * whether the stop came from the native button (which also fires
+   * onDraftStopped) — the early draft is over either way. Optional (tests
+   * leave it unset).
+   */
+  onPreflightAbort?: () => void;
   /** Dialog mirroring host (absent when mirrorDialogs is off or tests don't exercise it). */
   dialogs?: DialogsPort;
+  /**
+   * True while the previous run's finalize (m1→m2→m3) is in flight. When set,
+   * incoming prompts queue instead of racing the finalize — the T6 early
+   * draft is not raised until the run actually starts. Wired by index.ts to
+   * the current mirror; absent in tests that don't exercise it.
+   */
+  isFinalizing?: () => boolean;
+  /**
+   * Resolves after the in-flight finalize has fully delivered (m1→m2→m3).
+   * NEVER whenSettled() — onAgentStart() replaces that promise with the next
+   * run's settlement. Wired by index.ts to the current mirror; absent in tests
+   * that don't exercise it (the drain then proceeds normally).
+   */
+  whenFinalized?: () => Promise<void>;
 }
 
 export function timeAgo(ms: number, now = Date.now()): string {
@@ -294,12 +352,354 @@ export class SessionBridge {
   lookupRun(nonce: string): string | undefined {
     return this.pendingRuns.get(nonce);
   }
+  /** True while a MANUAL compaction is in flight — index.ts uses this so
+   *  /stop's idle media-batch clear never swallows the compaction stop. */
+  isCompacting(): boolean {
+    return this.compactState !== undefined;
+  }
+  /** True while prompts are queued behind an in-flight finalize/run — the
+   *  /stop path must forward to the bridge, never early-return the clear. */
+  hasPendingPrompts(): boolean {
+    return this.pendingPrompts.length > 0;
+  }
+  /** True between pi.sendPrompt(..., "now") and onAgentStart / onAgentSettled /
+   *  the 2 s preflight fallback — the preflight window. A /stop in this window
+   *  must reach the bridge (it retires the T6 draft and aborts the run). */
+  isPreflightInFlight(): boolean {
+    return this.startingRun;
+  }
   private compactState: CompactState | undefined;
   private compactDraftSeq = 0;
   private compactHbTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(deps: BridgeDeps) {
     this.deps = deps;
+  }
+
+  // ── event-driven prompt queue ──
+  // A prompt arriving while the mirror is finalizing (or a run is starting)
+  // is queued, not dispatched — the finalize must deliver before the next run
+  // starts. The queue pushes synchronously (before any await) so a drain can
+  // never race an enqueue; the drain is single-flight and resolves solely via
+  // the run-start lifecycle/timers, never on a stale run's settlement.
+  private pendingPrompts: { chatId: number; text: string; images?: PiImageInput[]; expandPromptTemplates?: boolean }[] = [];
+  private drainRunning = false;
+  /** True between pi.sendPrompt(..., "now") and onAgentStart / onAgentSettled / the 2 s preflight fallback. */
+  private startingRun = false;
+  /** True while a run WE started is still in flight (set by onAgentStart, cleared by the settle that matches it, or dispose). Distinguishes Run 1's wrap-up settle from a later run's run-start gap. */
+  private agentRunning = false;
+  /** Set by /stop in the preflight window: when the run finally starts (agent_start), abort it immediately — pi.abort() before agent_start is a complete no-op (AgentSession.abort() only sets the abort flag once the run exists). Cleared by markStartingRun/onAgentStart/onAgentSettled/dispose. */
+  private abortOnStart = false;
+  /** Expiry for abortOnStart: the flag is only valid for the preflight window — if the run never starts (preflight failure: no agent_start, no agent_settled), the flag must die with the window or it would abort the NEXT unrelated run (a TUI prompt, a /skill). Unref'd. */
+  private abortOnStartTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Resolved by onAgentStart/onAgentSettled/dispose/the fallback timer — wakes a drain waiting for the run to start. */
+  private agentStartWaiters: (() => void)[] = [];
+  private startTimer: ReturnType<typeof setTimeout> | undefined;
+  private disposed = false;
+
+  /**
+   * Called by the NEW instance (index.ts, before polling) so a stale bridge
+   * never dispatches: cancels the queue, the fallback timer and any pending
+   * drain (the drain re-checks disposed at each step).
+   */
+  dispose(): void {
+    this.disposed = true;
+    this.pendingPrompts = [];
+    this.clearStartingRunTimer();
+    this.startingRun = false;
+    this.agentRunning = false;
+    this.abortOnStart = false;
+    this.clearAbortOnStartTimer();
+    const waiters = this.agentStartWaiters;
+    this.agentStartWaiters = [];
+    for (const w of waiters) w();
+  }
+
+  /**
+   * The run started (index.ts, agent_start): unblocks the drain — the run now
+   * owns the queue. Also fires from onAgentSettled when no run we started is
+   * still in flight (a preflight failure before agent_start must not leave a
+   * drain hanging).
+   */
+  onAgentStart(): void {
+    // A run we launched is now in flight: its settle (or dispose) is what
+    // clears this flag. A later stale settle must NOT touch startingRun.
+    this.agentRunning = true;
+    if (this.abortOnStart) {
+      // The user asked to stop THIS run — abort it the moment it starts
+      // (a pi.abort() during preflight was a no-op: the abort flag only
+      // exists once the run exists).
+      this.abortOnStart = false;
+      this.deps.pi.abort();
+    }
+    this.clearAbortOnStartTimer(); // the flag is consumed or expired — either way the timer is done
+    this.releaseStartingRun();
+  }
+
+  onAgentSettled(): void {
+    this.abortOnStart = false; // a run settled — there is nothing left to abort
+    this.clearAbortOnStartTimer();
+    if (this.agentRunning) {
+      // The settle belongs to the run we started — Run 1's wrap-up, not Run 2's
+      // run-start gap (Run 2 may still be under async preflight: pi flipped
+      // neither isIdle nor the event stream yet). Clear the flag and leave
+      // startingRun alone — releasing it here would dispatch the pending
+      // prompt into a still-starting run ("Agent is already processing").
+      this.agentRunning = false;
+      return;
+    }
+    this.releaseStartingRun();
+  }
+
+  private releaseStartingRun(): void {
+    this.startingRun = false;
+    this.clearStartingRunTimer();
+    const waiters = this.agentStartWaiters;
+    this.agentStartWaiters = [];
+    for (const w of waiters) w();
+  }
+
+  private clearStartingRunTimer(): void {
+    if (this.startTimer !== undefined) {
+      clearTimeout(this.startTimer);
+      this.startTimer = undefined;
+    }
+  }
+
+  /** Clear the abortOnStart expiry (idempotent). */
+  private clearAbortOnStartTimer(): void {
+    if (this.abortOnStartTimer !== undefined) {
+      clearTimeout(this.abortOnStartTimer);
+      this.abortOnStartTimer = undefined;
+    }
+  }
+
+  /**
+   * Arm the abortOnStart expiry: the flag is only valid while the run's
+   * preflight can still start it (the same 2 s window as the startingRun
+   * fallback). If the preflight FAILED (no agent_start, no agent_settled),
+   * the flag must not outlive the window — it would abort the NEXT unrelated
+   * run (a TUI prompt, a /skill command). Unref'd so it never holds the
+   * process open.
+   */
+  private armAbortOnStartExpiry(): void {
+    this.clearAbortOnStartTimer();
+    const t = setTimeout(() => {
+      this.abortOnStart = false;
+      this.abortOnStartTimer = undefined;
+    }, 2000);
+    t.unref?.();
+    this.abortOnStartTimer = t;
+  }
+
+  /**
+   * Arm the "a run is starting" gap: the run may not start (preflight failure)
+   * — after 2 s the gap is released so the queue can proceed with the next
+   * prompt. Unref'd so it never holds the process open.
+   */
+  private markStartingRun(): void {
+    this.startingRun = true;
+    this.abortOnStart = false;
+    this.clearAbortOnStartTimer();
+    this.clearStartingRunTimer();
+    const t = setTimeout(() => {
+      this.startingRun = false;
+      this.clearStartingRunTimer();
+      const waiters = this.agentStartWaiters;
+      this.agentStartWaiters = [];
+      for (const w of waiters) w();
+    }, 2000);
+    t.unref?.();
+    this.startTimer = t;
+  }
+
+  /**
+   * A run-start wait, with a cancel handle. Always queues a waiter — the
+   * race with whenFinalized() in the drain must actually wait for a run to
+   * start (agent_start/settle/dispose/the fallback timer); a fast-resolve
+   * here would spin the drain forever. `cancel()` removes the waiter when
+   * the other side of a Promise.race wins the race (a leaked waiter would
+   * fire stale waiters on the next agent_start).
+   */
+  private waitForRunStart(): { promise: Promise<void>; cancel: () => void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    const cancel = (): void => {
+      const idx = this.agentStartWaiters.indexOf(resolve);
+      if (idx >= 0) this.agentStartWaiters.splice(idx, 1);
+    };
+    this.agentStartWaiters.push(resolve);
+    return { promise, cancel };
+  }
+
+  /**
+   * B6: reject a prompt while a MANUAL compaction is in flight — pi's
+   * prompt() throws in that window ("Cannot submit a prompt while compaction
+   * is in progress") and isIdle() is still true there, so without this gate
+   * the prompt would be silently lost (the rejection is invisible to
+   * extensions: the ExtensionAPI sendUserMessage discards the promise) and
+   * the early draft would orphan forever (its heartbeat keeps re-sending it
+   * past the ~30 s draft expiry). Sends the notice + re-raises the same compact
+   * draft (a plain send dismisses it) so the caller can bail.
+   * NOTE: in-run AUTO-compaction must NOT be gated — pi's guard is
+   * manual-only, and a prompt there is steer-queued and delivered after the
+   * compact (see spec C-section note).
+   */
+  private async rejectCompactingPrompt(chatId: number): Promise<void> {
+    const { out } = this.deps;
+    await out.send(
+      chatId,
+      "🗜 Compaction already in progress — resend your prompt after it finishes"
+    );
+    // A plain send dismisses the pending rich draft (Bot API behavior —
+    // field report: the "Compacting context…" draft vanished until the next
+    // heartbeat tick). Re-raise the SAME draft immediately so it comes back
+    // right after the rejection. Re-read the state: compact may have finished
+    // during the awaited send (then there is no draft to restore).
+    const c = this.compactState;
+    if (c && c.draftId !== 0)
+      void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+  }
+
+  /**
+   * The shared dispatch rule: busy → steer now; finalizing/starting/queued →
+   * queue (sync push + drain kick, then the queued ack); idle & ready → start
+   * the run with "now". The queued branch deliberately does NOT call
+   * onPromptAccepted — the T6 early draft belongs to the run that actually
+   * starts (the mirror spawns it from the real agent_start).
+   */
+  private async submitOrQueuePrompt(
+    chatId: number,
+    text: string,
+    opts?: { images?: PiImageInput[]; expandPromptTemplates?: boolean },
+  ): Promise<void> {
+    // B6: a manual compaction may have STARTED since the caller's own gate
+    // ran — never submit into that window. The check itself runs SYNCHRONOUSLY
+    // so the queued push in branch 2 stays synchronous (the "queued
+    // synchronously" contract — the push must precede any await) — the
+    // B6 send happens only in the compacting case (see rejectCompactingPrompt).
+    if (this.compactState) {
+      await this.rejectCompactingPrompt(chatId);
+      return;
+    }
+    const { pi, out } = this.deps;
+    const withOpts = (): { images?: PiImageInput[]; expandPromptTemplates?: boolean } => ({
+      ...(opts?.images ? { images: opts.images } : {}),
+      ...(opts?.expandPromptTemplates !== undefined ? { expandPromptTemplates: opts.expandPromptTemplates } : {}),
+    });
+    // 1. Pi is already busy, no run is starting, no earlier prompts queued.
+    if (!pi.isIdle() && !this.startingRun && this.pendingPrompts.length === 0) {
+      this.deps.onPromptAccepted?.();
+      pi.sendPrompt(text, "steer", withOpts());
+      await out.send(chatId, "⚡️ Message queued");
+      return;
+    }
+    // 2. Finalize in flight (even mid-m1/m2/m3), a run is starting, or earlier
+    // prompts are queued → queue (push + drain kick BEFORE any await).
+    if ((pi.isIdle() && this.deps.isFinalizing?.()) || this.startingRun || this.pendingPrompts.length > 0) {
+      this.pendingPrompts.push({ chatId, text, ...(opts?.images ? { images: opts.images } : {}), ...(opts?.expandPromptTemplates !== undefined ? { expandPromptTemplates: opts.expandPromptTemplates } : {}) });
+      this.kickDrain();
+      await out.send(chatId, "⚡️ Message queued");
+      return;
+    }
+    // 3. Idle & ready — dispatch immediately.
+    this.markStartingRun();
+    this.deps.onPromptAccepted?.();
+    pi.sendPrompt(text, "now", withOpts());
+  }
+
+  /** Single-flight drain (fire and forget). */
+  private kickDrain(): void {
+    if (this.drainRunning || this.disposed) return;
+    this.drainRunning = true;
+    void this.drain().catch(() => {});
+  }
+
+  private async drain(): Promise<void> {
+    try {
+      for (;;) {
+        if (this.disposed || this.pendingPrompts.length === 0) return;
+        // 1. A run is starting — the queue holds until agent_start fires.
+        if (this.startingRun) {
+          const { promise, cancel } = this.waitForRunStart();
+          try {
+            await promise;
+          } finally {
+            cancel();
+          }
+          if (this.disposed) return;
+          continue;
+        }
+        // 2. A run is in flight (concurrent TUI prompt) — steer everything
+        // queued into it (checked BEFORE isFinalizing so a TUI run steers
+        // immediately instead of waiting for m3).
+        if (!this.deps.pi.isIdle()) {
+          const queued = this.pendingPrompts.splice(0);
+          for (const p of queued)
+            this.deps.pi.sendPrompt(p.text, "steer", {
+              ...(p.images ? { images: p.images } : {}),
+              ...(p.expandPromptTemplates !== undefined ? { expandPromptTemplates: p.expandPromptTemplates } : {}),
+            });
+          continue;
+        }
+        // 3. Finalize in flight (pi is idle) — wait for the delivery, with
+        // a concurrent TUI onAgentStart racing in as the winner.
+        if (this.deps.isFinalizing?.() && this.deps.whenFinalized) {
+          const runStart = this.waitForRunStart();
+          try {
+            await Promise.race([this.deps.whenFinalized(), runStart.promise]);
+          } finally {
+            // Finalize won the race — the run-start waiter is stale and
+            // must not leak (it would fire on the next agent_start).
+            runStart.cancel();
+          }
+          if (this.disposed) return;
+          continue;
+        }
+        // 4. Idle & ready — dispatch the first one with "now".
+        // B6: a manual compaction is in flight (pi.isIdle() === true while
+        // the compaction runs) — reject every queued prompt with the same
+        // notice the direct prompt path uses, re-raise the compact draft
+        // (a plain send dismisses it), and exit — the queue is empty.
+        if (this.compactState) {
+          const compact = this.compactState;
+          for (const p of this.pendingPrompts.splice(0)) {
+            this.deps.pi.notifyUi("pi-tg: queued prompt rejected — compaction is in progress", "error");
+            await this.deps.out
+              .send(p.chatId, "🗜 Compaction already in progress — resend your prompt after it finishes")
+              .catch(() => {});
+          }
+          if (compact.draftId !== 0)
+            void this.deps.out.sendDraft(compact.chatId, compact.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+          return;
+        }
+        const first = this.pendingPrompts.shift()!;
+        this.markStartingRun();
+        this.deps.onPromptAccepted?.();
+        try {
+          this.deps.pi.sendPrompt(first.text, "now", {
+            ...(first.images ? { images: first.images } : {}),
+            ...(first.expandPromptTemplates !== undefined ? { expandPromptTemplates: first.expandPromptTemplates } : {}),
+          });
+        } catch (err) {
+          // The prompt did not start (pi rejected it synchronously — stale
+          // context, invalid delivery). Release the run-start gap so the
+          // queue is not held for 2 s by a phantom run, report the loss,
+          // and re-loop so the remaining prompts keep draining (the
+          // failed prompt was already shifted off the queue, so the
+          // loop is bounded by the queue length).
+          this.releaseStartingRun();
+          const msg = err instanceof Error ? err.message : String(err);
+          this.deps.pi.notifyUi(`pi-tg: ${msg}`, "error");
+          await this.deps.out.send(first.chatId, `⚠️ ${escapeHtml(msg)}`).catch(() => {});
+          continue;
+        }
+      }
+    } finally {
+      this.drainRunning = false;
+    }
   }
 
   /**
@@ -448,8 +848,10 @@ export class SessionBridge {
     }
   }
 
-  /** Top-level entry: never throws; failures become a ⚠ message + TUI notice. */
+  /** Top-level entry: never throws; failures become a ⚠ message + TUI notice.
+   * A disposed bridge (session replacement / shutdown) never dispatches. */
   async dispatch(action: TgAction): Promise<void> {
+    if (this.disposed) return;
     if (action.kind === "ignore") return;
     try {
       await this.handle(action);
@@ -621,28 +1023,78 @@ export class SessionBridge {
         // manual-only, and a prompt there is steer-queued and delivered
         // after the compact (see spec C-section note).
         if (this.compactState) {
-          await out.send(
-            action.chatId,
-            "🗜 Compaction already in progress — resend your prompt after it finishes"
-          );
-          // A plain send dismisses the pending rich draft (Bot API behavior —
-          // field report: the "Compacting context…" draft vanished until the
-          // next heartbeat tick). Re-raise the SAME draft immediately so it
-          // comes back right after the rejection. Re-read the state: compact
-          // may have finished during the awaited send (then there is no
-          // draft to restore).
-          const c = this.compactState;
-          if (c && c.draftId !== 0)
-            void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+          await this.rejectCompactingPrompt(action.chatId);
           return;
         }
-        // T6 early draft: the spinner goes out as soon as the prompt is
-        // accepted — BEFORE the busy check (a broken ctx must not keep the
-        // draft from going out) and before agent_start.
-        this.deps.onPromptAccepted?.();
-        const busy = !pi.isIdle();
-        pi.sendPrompt(action.text, busy ? "steer" : "now");
-        if (busy) await out.send(action.chatId, "⚡️ Message queued");
+        await this.submitOrQueuePrompt(action.chatId, action.text);
+        return;
+      }
+      case "mediaBatchPrompt": {
+        // B6: identical gate to the text path — never download or prompt
+        // while a MANUAL compaction is in flight.
+        if (this.compactState) {
+          await this.rejectCompactingPrompt(action.chatId);
+          return;
+        }
+        if (!this.deps.downloadAttachment) {
+          await out.send(action.chatId, "⚠️ File handling unavailable — no downloader is wired.");
+          return;
+        }
+        // Download each file in arrival order with PER-FILE failure isolation:
+        // one oversized/broken file gets a ⚠️ warning and never sinks the
+        // rest of the batch. Warnings are plain text (parseMode: null) — the
+        // message carries file names / error text that must not be HTML-parsed.
+        const saved: { att: SavedAttachment }[] = [];
+        for (const item of action.items) {
+          // The bridge may be disposed mid-download (/new, /reload, /tg:config,
+          // session_shutdown) — never download the remaining files, and never
+          // prompt into a generation that is gone.
+          if (this.disposed) return;
+          // A manual compaction may have STARTED while the previous file was
+          // downloading (pi.isIdle() stays true during manual compaction) —
+          // stop downloading early and let the post-loop B6 gate reject the
+          // batch (the prompt must never reach pi's compaction guard).
+          if (this.compactState) break;
+          try {
+            const att = await this.deps.downloadAttachment(item, action.chatId);
+            saved.push({ att });
+          } catch (err) {
+            // The bridge may be disposed WHILE the download rejects (after
+            // the await settled but before this catch runs) — a torn-down
+            // generation must never post the warning or mutate anything.
+            if (this.disposed) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            const label = item.filename ?? item.mediaKind;
+            await out.send(action.chatId, `⚠️ ${label}: ${msg}`, { parseMode: null }).catch(() => {});
+          }
+        }
+        // Re-check the disposed flag after the whole download loop: the last
+        // await may have landed after teardown.
+        if (this.disposed) return;
+        // Re-check the B6 guard: manual compaction may have started during the
+        // downloads (10–15 files can take several seconds). The post-loop gate
+        // sends the B6 notice and bails instead of submitting into pi's
+        // compaction guard — which would throw inside fire-and-forget
+        // sendUserMessage and silently lose the whole batch.
+        if (this.compactState) {
+          await this.rejectCompactingPrompt(action.chatId);
+          return;
+        }
+        if (saved.length === 0) return; // everything failed — no prompt, no spinner
+        // Attachment lines in arrival order; only magic-byte-verified raster
+        // images (isImage) become inline image parts — everything else is a
+        // path the agent reads with its file tools.
+        const lines = saved.map(({ att }) => `[Attached ${att.isImage ? "image" : "file"}: ${att.path}]`);
+        const images: PiImageInput[] = saved
+          .filter(({ att }) => att.isImage && att.base64 !== undefined && att.mimeType !== undefined)
+          .map(({ att }) => ({ type: "image", data: att.base64!, mimeType: att.mimeType! }));
+        const text = action.caption ? `${action.caption}\n\n${lines.join("\n")}` : lines.join("\n");
+        // LITERAL: the caption (and attachment lines) may start with `/` —
+        // never expand as a command/template.
+        await this.submitOrQueuePrompt(action.chatId, text, {
+          ...(images.length > 0 ? { images } : {}),
+          expandPromptTemplates: false,
+        });
         return;
       }
       case "status":
@@ -665,13 +1117,40 @@ export class SessionBridge {
               .catch(() => {});
           return; // the final "⚠️ Compaction cancelled" comes via finishCompact
         }
-        if (pi.isIdle()) await out.send(action.chatId, "Nothing to stop — session is idle.");
-        else {
-          pi.abort();
-          if (action.draftId !== undefined) this.deps.onDraftStopped?.(action.draftId); // the run's draft id is suppressed until the mirror's can_stop=false reset packet
-          const stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
-          if (stopMsg !== undefined) void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️"); // waits for the aborted turn to end
+        if (pi.isIdle() && !this.startingRun && this.pendingPrompts.length > 0) {
+          this.pendingPrompts = [];
+          await out.send(action.chatId, "⏹️ Cleared queued message(s).");
+          return;
         }
+        if (pi.isIdle() && !this.startingRun) {
+          await out.send(action.chatId, "Nothing to stop — session is idle.");
+          return;
+        }
+        // A run is active or starting (preflight in flight — pi.isIdle() is
+        // still true while the prompt is under async preflight): abort it.
+        // Queued prompts must not launch a new run after the aborted one
+        // settles — discard the queue.
+        this.pendingPrompts = [];
+        if (action.draftId !== undefined) this.deps.onDraftStopped?.(action.draftId); // the run's draft id is suppressed until the mirror's can_stop=false reset packet
+        if (pi.isIdle()) {
+          // PREFLIGHT in flight: pi.abort() is a complete no-op —
+          // AgentSession.abort() only sets the abort flag once the run exists
+          // (inside the try in _startRun), and _startRun would reset the flag
+          // anyway. The run will start and run unless we abort it from
+          // onAgentStart. Also retire the T6 early draft (with or without the
+          // native button — the draft is over either way): stop its heartbeat
+          // and settle its promise so waitForIdle/stampAfterIdle resolve and no
+          // spinner leaks; release the run-start gap so a second /stop (or the
+          // drain) is a clean no-op.
+          this.abortOnStart = true;
+          this.armAbortOnStartExpiry(); // preflight failure → no agent_start → the flag must not outlive the window
+          this.releaseStartingRun();
+          this.deps.onPreflightAbort?.();
+        } else {
+          pi.abort();
+        }
+        const stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
+        if (stopMsg !== undefined) void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️"); // waits for the aborted turn to end
         return;
       }
       case "level_mute":
@@ -916,6 +1395,11 @@ export class SessionBridge {
       await out.send(chatId, "⚡️ Agent is busy — send /stop first, then retry.");
       return;
     }
+    // A resource command (skill/template) starts its OWN run — it is not the
+    // run the user asked to stop: reset abortOnStart or onAgentStart would
+    // abort this command's run the moment it starts.
+    this.abortOnStart = false;
+    this.clearAbortOnStartTimer();
     try {
       pi.runCommand(d.name, d.args);
     } catch (err) {

@@ -47,6 +47,8 @@ export interface TelegramConfig {
   errorSettleMs: number;
   /** Code fences with a body of more than this many lines are wrapped in a closed <details>. */
   codeFoldLines: number;
+  /** Max size (bytes) for files sent to Telegram via `pi_tg_send_file`. Telegram's cloud bot API caps uploads at 50 MB; self-hosted servers lift it to 2,000 MB. */
+  maxFileBytes: number;
   /** Agent output level (see `OutputLevel`). */
   level: OutputLevel;
   /** Mirror other extensions' TUI dialogs (select/confirm/input/editor) to Telegram as interactive messages. */
@@ -76,7 +78,7 @@ export interface ConfigOptions {
 
 export const DEFAULTS: Pick<
   TelegramConfig,
-  "streamEditMs" | "askClearOnSwitch" | "maxSessionList" | "draftHeartbeatMs" | "errorSettleMs" | "codeFoldLines" | "level" | "mirrorDialogs" | "sentMessageIds" | "seenUpdateIds"
+  "streamEditMs" | "askClearOnSwitch" | "maxSessionList" | "draftHeartbeatMs" | "errorSettleMs" | "codeFoldLines" | "maxFileBytes" | "level" | "mirrorDialogs" | "sentMessageIds" | "seenUpdateIds"
 > = {
   streamEditMs: 1500,
   askClearOnSwitch: true,
@@ -84,6 +86,7 @@ export const DEFAULTS: Pick<
   draftHeartbeatMs: 17_000,
   errorSettleMs: 5_000,
   codeFoldLines: 25,
+  maxFileBytes: 50 * 1024 * 1024,
   level: "full",
   mirrorDialogs: true,
   sentMessageIds: [],
@@ -167,6 +170,7 @@ export function sanitize(raw: unknown): TelegramConfig {
     draftHeartbeatMs: clampInt(obj.draftHeartbeatMs, DEFAULTS.draftHeartbeatMs, 5_000, 25_000),
     errorSettleMs: clampInt(obj.errorSettleMs, DEFAULTS.errorSettleMs, 1_000, 30_000),
     codeFoldLines: clampInt(obj.codeFoldLines, DEFAULTS.codeFoldLines, 5, 500),
+    maxFileBytes: clampInt(obj.maxFileBytes, DEFAULTS.maxFileBytes, 1024 * 1024, 2000 * 1024 * 1024),
     level: parseLevel(obj),
     mirrorDialogs: typeof obj.mirrorDialogs === "boolean" ? obj.mirrorDialogs : DEFAULTS.mirrorDialogs,
     sentMessageIds: capSentIds(obj.sentMessageIds),

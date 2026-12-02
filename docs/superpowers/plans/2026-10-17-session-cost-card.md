@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript (Node ≥ 24, type-stripping, `node --test`), pi-coding-agent extension API (`ctx.sessionManager.getBranch()`).
 
-**Design doc:** `docs/plans/2026-10-17-session-cost-card-design.md` (scope, decisions, rationale — read it first).
+**Design doc:** `docs/superpowers/specs/2026-10-17-session-cost-card-design.md` (scope, decisions, rationale — read it first).
 
 **Test command:** `node --test tests/<file>.test.ts` (always pass a timeout; full suite: `node --test tests/*.test.ts`).
 
