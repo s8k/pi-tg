@@ -357,6 +357,17 @@ export class SessionBridge {
   isCompacting(): boolean {
     return this.compactState !== undefined;
   }
+  /** True while prompts are queued behind an in-flight finalize/run — the
+   *  /stop path must forward to the bridge, never early-return the clear. */
+  hasPendingPrompts(): boolean {
+    return this.pendingPrompts.length > 0;
+  }
+  /** True between pi.sendPrompt(..., "now") and onAgentStart / onAgentSettled /
+   *  the 2 s preflight fallback — the preflight window. A /stop in this window
+   *  must reach the bridge (it retires the T6 draft and aborts the run). */
+  isPreflightInFlight(): boolean {
+    return this.startingRun;
+  }
   private compactState: CompactState | undefined;
   private compactDraftSeq = 0;
   private compactHbTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1015,6 +1026,10 @@ export class SessionBridge {
         // message carries file names / error text that must not be HTML-parsed.
         const saved: { att: SavedAttachment }[] = [];
         for (const item of action.items) {
+          // The bridge may be disposed mid-download (/new, /reload, /tg:config,
+          // session_shutdown) — never download the remaining files, and never
+          // prompt into a generation that is gone.
+          if (this.disposed) return;
           try {
             const att = await this.deps.downloadAttachment(item, action.chatId);
             saved.push({ att });
@@ -1024,6 +1039,9 @@ export class SessionBridge {
             await out.send(action.chatId, `⚠️ ${label}: ${msg}`, { parseMode: null }).catch(() => {});
           }
         }
+        // Re-check the disposed flag after the whole download loop: the last
+        // await may have landed after teardown.
+        if (this.disposed) return;
         if (saved.length === 0) return; // everything failed — no prompt, no spinner
         // Attachment lines in arrival order; only magic-byte-verified raster
         // images (isImage) become inline image parts — everything else is a

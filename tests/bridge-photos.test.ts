@@ -227,3 +227,47 @@ test("mediaBatchPrompt while a manual compaction is in flight: B6 rejection, zer
   assert.equal(drafts.length, 2, "the compact draft was raised by /compact and re-raised by the B6 gate (a plain send dismisses it)");
   assert.equal(drafts[1]!.draftId, drafts[0]!.draftId, "the SAME draft id is re-raised");
 });
+
+test("mediaBatchPrompt: dispose while a download is in flight — loop bails, no prompt, no warning leak", async () => {
+  const pi = new FakePi();
+  const out = new FakeOut();
+  const deps = makeDeps(pi.build(), out);
+  const dlCalls: InboundMediaItem[] = [];
+  let resolveFirst!: (att: SavedAttachment) => void;
+  deps.downloadAttachment = (item) => {
+    dlCalls.push(item);
+    if (item.messageId === 1) {
+      return new Promise<SavedAttachment>((res) => { resolveFirst = res; });
+    }
+    return Promise.resolve({ path: "/tmp/b", isImage: false });
+  };
+  const bridge = new SessionBridge(deps);
+  const dispatchP = bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 42,
+    items: [mediaItem(1), mediaItem(2)],
+  });
+  await new Promise((r) => setTimeout(r, 20)); // let the first download start
+  assert.equal(dlCalls.length, 1, "item 1 is downloading");
+  bridge.dispose(); // /new, /reload, /tg:config, session_shutdown — mid-download
+  resolveFirst({ path: "/tmp/a", isImage: false });
+  await dispatchP;
+  assert.equal(dlCalls.length, 1, "the loop bailed after dispose — item 2 was never downloaded");
+  assert.equal(pi.sentPrompts.length, 0, "no prompt may be dispatched after dispose");
+  assert.equal(out.calls.filter((c) => c.kind === "send").length, 0, "no warning or spinner may be sent after dispose");
+});
+
+test("mediaBatchPrompt: dispose before dispatch — nothing is downloaded and nothing is sent", async () => {
+  const pi = new FakePi();
+  const out = new FakeOut();
+  const deps = makeDeps(pi.build(), out);
+  const dlCalls: InboundMediaItem[] = [];
+  deps.downloadAttachment = (item) => {
+    dlCalls.push(item);
+    return Promise.resolve({ path: "/tmp/a", isImage: false });
+  };
+  const bridge = new SessionBridge(deps);
+  bridge.dispose(); // disposed before the action is even dispatched
+  await bridge.dispatch({ kind: "mediaBatchPrompt", chatId: 42, items: [mediaItem(1)] });
+  assert.equal(dlCalls.length, 0, "dispatch() on a disposed bridge is a no-op (it checks disposed up front)");
+});

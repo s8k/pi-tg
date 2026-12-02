@@ -62,7 +62,7 @@
   - `export function sanitizeInboundFilename(raw: string | undefined, fallbackExt: string): string`
   - `export function saveInboundAttachment(dir: string, chatId: number, messageId: number, bytes: Uint8Array, meta: { mediaKind: InboundMediaKind; filename?: string; mimeType?: string }): SavedAttachment`
 
-- [ ] **Step 1: Write failing tests in `tests/files.test.ts`**
+- [x] **Step 1: Write failing tests in `tests/files.test.ts`**
 
 Add tests asserting:
 1. `sanitizeInboundFilename`:
@@ -80,24 +80,24 @@ Add tests asserting:
    - `mediaKind: "document"` with `.xlsx` bytes and `filename: "Q1 report.xlsx"` → writes `file-<chatId>-<messageId>-Q1 report.xlsx` (`0o600`), exact bytes on disk, `{ isImage: false, mimeType: ..., base64: undefined }`
    - `mediaKind: "voice"` with no `filename`, `mimeType: "audio/ogg"` → writes `file-<chatId>-<messageId>-attachment.ogg` (or `voice.ogg`), `{ isImage: false }`
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `node --test tests/files.test.ts`  
 Expected: FAIL (`sanitizeInboundFilename` / `saveInboundAttachment` not exported).
 
-- [ ] **Step 3: Implement the exports in `src/files.ts`**
+- [x] **Step 3: Implement the exports in `src/files.ts`**
 
 - `sniffRasterImageMime(bytes)`: same 4 magic-byte checks as `sniffImageMime` (JPEG/PNG/GIF/WebP), returning `undefined` on no match; refactor `sniffImageMime` to `sniffRasterImageMime(bytes) ?? { mimeType: "image/jpeg", ext: "jpg" }`.
 - `isInlineImageMime(m)`: `m === "image/jpeg" || m === "image/png" || m === "image/gif" || m === "image/webp"`.
 - `sanitizeInboundFilename(raw, fallbackExt)`: split on `/[/\\]/` taking last segment, replace `/[<>:"|?*\x00-\x1f]/g` with `"_"`, strip leading dots/spaces, cap to 120 chars preserving extension, fallback to `attachment.${fallbackExt.replace(/^\./, "") || "bin"}`.
 - `saveInboundAttachment`: for `mediaKind === "photo"` delegate to `saveInboundPhoto` (`isImage: true`); otherwise pick fallback extension from `meta.mimeType` / `mediaKind` (`voice → ogg`, `video → mp4`, `audio → mp3`, `animation → mp4`, else `bin`), write unmodified `bytes` to `join(dir, \`file-${chatId}-${messageId}-${safeName}\`)` with `{ mode: 0o600 }`, and set `isImage: true` + `base64` iff `mediaKind === "document"` and `sniffRasterImageMime(bytes)` returns a match.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `./node_modules/.bin/tsc --noEmit` and `node --test tests/files.test.ts tests/boundary.test.ts`  
 Expected: PASS, 0 TS errors.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/files.ts tests/files.test.ts
@@ -121,7 +121,7 @@ git commit -m "feat: add inbound attachment sanitization, raster sniffing, and p
   - `export interface InboundMediaCollectorDeps { setTimer(fn: () => void, ms: number): unknown; clearTimer(handle: unknown): void; onFlush(batch: InboundMediaBatch): void; coalesceMs?: number; }`
   - `export class InboundMediaCollector` with `push(chatId: number, item: InboundMediaItem): void`, `flushChat(chatId: number): boolean`, `clearChat(chatId: number): boolean`, `hasPending(chatId: number): boolean`, `dispose(): void`.
 
-- [ ] **Step 1: Write failing tests in `tests/inbound-media.test.ts`**
+- [x] **Step 1: Write failing tests in `tests/inbound-media.test.ts`**
 
 Using a tiny fake timer harness (`advance(ms)`):
 1. Solo item (`!mediaGroupId`, no open batch) → `onFlush` fires synchronously (`0 ms`), `hasPending(chatId) === false`.
@@ -132,23 +132,23 @@ Using a tiny fake timer harness (`advance(ms)`):
 6. `clearChat(chatId)` → cancels timer, drops items without calling `onFlush`, returns `true` (`false` when nothing pending).
 7. `dispose()` → cancels all timers across all chats, drops pending items, ignores subsequent `push()`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `node --test tests/inbound-media.test.ts`  
 Expected: FAIL (module `../src/inbound-media.ts` not found).
 
-- [ ] **Step 3: Implement `src/inbound-media.ts`**
+- [x] **Step 3: Implement `src/inbound-media.ts`**
 
 - Keep `private pending = new Map<number, { items: InboundMediaItem[]; timer: unknown }>()`.
 - On `push(chatId, item)`: if `disposed` return; if `!existing && !item.mediaGroupId` call `onFlush({ chatId, items: [item], ...(item.caption ? { caption: item.caption } : {}) })` immediately; else append to `existing` (or create new entry), cancel prior timer if any, and arm `setTimer(() => this.flushChat(chatId), this.coalesceMs)`.
 - On `flushChat(chatId)`: delete entry from `pending`, `clearTimer(entry.timer)`, merge non-empty `item.caption`s with `"\n\n"`, invoke `onFlush`.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `./node_modules/.bin/tsc --noEmit` and `node --test tests/inbound-media.test.ts tests/boundary.test.ts`  
 Expected: PASS, 0 TS errors.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/inbound-media.ts tests/inbound-media.test.ts
@@ -173,7 +173,7 @@ git commit -m "feat: add InboundMediaCollector with 1.5s album-triggered coalesc
   - `BridgeDeps.downloadAttachment?(item: InboundMediaItem, chatId: number): Promise<SavedAttachment>`.
   - `SessionBridge` `case "mediaBatchPrompt"` handling B6 compaction gate, per-item download + `⚠️ <label>: <msg>` partial failures, `[Attached image: <path>]` / `[Attached file: <path>]` prompt assembly, and `submitOrQueuePrompt(..., { images, expandPromptTemplates: false })` preserving `expandPromptTemplates` through `pendingPrompts`.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 1. In `tests/wiring.test.ts`:
    - `makeTelegramPi.sendPrompt("hi", "now", { expandPromptTemplates: false })` (no `images`) calls `pi.sendUserMessage("hi", { expandPromptTemplates: false })`.
@@ -187,24 +187,24 @@ git commit -m "feat: add InboundMediaCollector with 1.5s album-triggered coalesc
 3. In `tests/bridge-queue.test.ts` (Review Focus #4):
    - Queued `mediaBatchPrompt` with a non-image `.xlsx` + caption `"/status check"` while `isFinalizing()` is `true` → after `whenFinalized()` resolves, dispatches with `expandPromptTemplates: false` and `images: undefined`.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
 
 Run: `node --test tests/wiring.test.ts tests/bridge-photos.test.ts tests/bridge-queue.test.ts`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement updates in `src/router.ts`, `src/wiring.ts`, `src/session-bridge.ts`, `tests/fake-pi.ts`**
+- [x] **Step 3: Implement updates in `src/router.ts`, `src/wiring.ts`, `src/session-bridge.ts`, `tests/fake-pi.ts`**
 
 - Add `mediaPrompt` and `mediaBatchPrompt` variants to `TgAction` in `src/router.ts` (importing `InboundMediaItem` from `./inbound-media.ts`).
 - Update `TelegramPi.sendPrompt` (`src/session-bridge.ts`), `makeTelegramPi.sendPrompt` (`src/wiring.ts`), and `FakePi.sendPrompt` (`tests/fake-pi.ts`) to accept `opts?: { images?: PiImageInput[]; expandPromptTemplates?: boolean }` (defaulting `expandPromptTemplates` to `true` when omitted and `images` is empty, `false` when `opts?.expandPromptTemplates === false` or `images?.length > 0`).
 - Store `expandPromptTemplates?: boolean` on `pendingPrompts` items in `SessionBridge` and forward `{ images, expandPromptTemplates }` in both `submitOrQueuePrompt` and `drain()`.
 - Add `BridgeDeps.downloadAttachment` and `case "mediaBatchPrompt"` in `SessionBridge.handle()` (keeping `case "photoPrompt"` delegating or intact until Task 4 removes it).
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `./node_modules/.bin/tsc --noEmit` and `node --test tests/wiring.test.ts tests/bridge-*.test.ts tests/boundary.test.ts`  
 Expected: PASS, 0 TS errors.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/router.ts src/wiring.ts src/session-bridge.ts tests/fake-pi.ts tests/wiring.test.ts tests/bridge-photos.test.ts tests/bridge-queue.test.ts
@@ -227,7 +227,7 @@ git commit -m "feat: add mediaBatchPrompt dispatch, partial-failure handling, an
 - Consumes: `TG_MAX_DOWNLOAD_BYTES`, `saveInboundAttachment` (`./src/files.ts`), `InboundMediaCollector` (`./src/inbound-media.ts`), `mediaPrompt` / `mediaBatchPrompt` (`./src/router.ts`).
 - Produces: Complete end-to-end inbound document/media support + 1.5 s coalescing wired in `index.ts`.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 1. In `tests/router.test.ts`:
    - `message.photo` (with and without `media_group_id`) → `{ kind: "mediaPrompt", chatId, item: { mediaKind: "photo", fileId: largest, mediaGroupId?, caption? } }`.
@@ -239,12 +239,12 @@ git commit -m "feat: add mediaBatchPrompt dispatch, partial-failure handling, an
    - E2E multi-document upload: **12 documents** (10 with `media_group_id: "g1"`, 2 with `media_group_id: "g2"`, caption on item 1, mix of PNG document + `.xlsx` document) → coalesced after 1.5 s into **one** `pi.sendUserMessage` call containing `[Attached image: ...]` + `[Attached file: ...]` lines, PNG `ImageContent` only for the PNG, and `expandPromptTemplates: false`.
    - **Review Focus #5:** plain text message arriving while a `media_group_id` batch is open flushes the batch *before* the text prompt; `/stop` while idle with a pending collector batch clears the batch and replies `"⏹️ Cleared queued message(s)."` without dispatching the batch when the timer elapses.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
 
 Run: `node --test tests/router.test.ts tests/index-smoke.test.ts`  
 Expected: FAIL.
 
-- [ ] **Step 3: Implement wiring across `src/telegram-client.ts`, `src/router.ts`, `src/session-bridge.ts`, `index.ts`**
+- [x] **Step 3: Implement wiring across `src/telegram-client.ts`, `src/router.ts`, `src/session-bridge.ts`, `index.ts`**
 
 - `src/telegram-client.ts`: add `TgDocument`, `TgVideo`, `TgAudio`, `TgVoice`, `TgAnimation` and fields on `TgMessage` (+ `media_group_id?: string`).
 - `src/router.ts`: extract media from `msg` in priority order `photo → animation → document → video → audio → voice`, emit `{ kind: "mediaPrompt", chatId, item }`, remove `photoPrompt`.
@@ -258,12 +258,12 @@ Expected: FAIL.
     - Before dispatching any other owner `prompt` or `/tg` command (when `"chatId" in action`): `mediaCollector?.flushChat(action.chatId)`.
 - Update `README.md` (`## Images & file attachments` and `## Known limitations (v1)`) and `docs/development.md` (add `src/inbound-media.ts` row, update `src/files.ts` and `src/router.ts` rows).
 
-- [ ] **Step 4: Run full verification**
+- [x] **Step 4: Run full verification**
 
 Run: `./node_modules/.bin/tsc --noEmit` and `node --test`  
 Expected: 0 TS errors; all tests pass (0 failures), including `tests/boundary.test.ts`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/telegram-client.ts src/router.ts src/session-bridge.ts index.ts tests/router.test.ts tests/bridge-photos.test.ts tests/bridge-queue.test.ts tests/index-smoke.test.ts README.md docs/development.md

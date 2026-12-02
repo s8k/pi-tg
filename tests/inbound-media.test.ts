@@ -208,3 +208,26 @@ test("chats are isolated: one chat's batch never affects another", () => {
   assert.equal(flushed.length, 2);
   assert.equal(flushed[1]!.chatId, 7);
 });
+
+test("standalone single: push returns the onFlush promise so the caller can await the dispatch (ordering)", async () => {
+  const h = makeHarness();
+  let resolved = false;
+  const c = new InboundMediaCollector({
+    ...h,
+    onFlush: () => new Promise<void>((r) => setTimeout(() => { resolved = true; r(); }, 10)),
+  });
+  const p = c.push(7, item(1));
+  assert.ok(p instanceof Promise, "the 0 ms standalone path returns a promise");
+  assert.equal(resolved, false, "nothing has happened yet — the promise is in flight");
+  await p;
+  assert.equal(resolved, true, "awaiting the returned promise waits for the dispatch to finish");
+});
+
+test("album/overflow path: push returns undefined (the caller must not block pollLoop)", () => {
+  const h = makeHarness();
+  const flushed: InboundMediaBatch[] = [];
+  const c = new InboundMediaCollector({ ...h, onFlush: (b) => { flushed.push(b); } });
+  assert.equal(c.push(7, item(1, { mediaGroupId: "g1" })), undefined);
+  assert.equal(c.push(7, item(2, { mediaGroupId: "g1" })), undefined);
+  assert.equal(flushed.length, 0);
+});

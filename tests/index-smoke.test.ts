@@ -1577,6 +1577,7 @@ const XLSX_BYTES = new TextEncoder().encode("PK\\x03\\x04xlsx");
 function mediaWire(
   calls: { method: string; body: unknown; markdown: string }[],
   fileBytes: Record<string, Uint8Array>,
+  learn = true,
 ): { restore: () => void; getUpdatesCount: () => number; resolveLongPoll: (updates: unknown[]) => void } {
   let batch = 0;
   let resolveLongPoll: ((updates: unknown[]) => void) | undefined;
@@ -1600,11 +1601,13 @@ function mediaWire(
     }
     if (method === "getUpdates") {
       batch++;
-      if (batch === 1)
+      if (batch === 1 && learn)
         return new Response(JSON.stringify({ ok: true, result: [{
           update_id: 1,
           message: { message_id: 1, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hi" },
         }] }), { status: 200 });
+      if (batch === 1 && !learn)
+        return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
       return new Promise<Response>((resolve, reject) => {
         const sig = init?.signal;
         const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
@@ -1761,7 +1764,9 @@ test("smoke: /stop while idle with a pending collector batch clears it — ⏹�
   const realFetch = globalThis.fetch;
   const cfgPath = join(agentDir, "pi-tg.json");
   const before = readFileSync(cfgPath, "utf-8");
-  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  // Pre-seed the owner chat (reload path) — no learn prompt, so the
+  // session is TRULY idle here (no preflight window) when /stop arrives.
+  writeFileSync(cfgPath, JSON.stringify({ ...PAIRED_CFG, ownerChatId: 42 }));
   t.after(() => {
     writeFileSync(cfgPath, before);
     handlers.get("session_shutdown")!();
@@ -1769,11 +1774,11 @@ test("smoke: /stop while idle with a pending collector batch clears it — ⏹�
   });
   const fileBytes: Record<string, Uint8Array> = { "files/f1.bin": PNG_BYTES };
   const calls: { method: string; body: unknown; markdown: string }[] = [];
-  const wire = mediaWire(calls, fileBytes);
+  const wire = mediaWire(calls, fileBytes, false); // no learn prompt — the owner chat is pre-seeded
   t.after(wire.restore);
 
-  handlers.get("session_start")!({}, fakeCtx);
-  await waitFor(() => wire.getUpdatesCount() >= 2, "owner chat learned");
+  handlers.get("session_start")!({ reason: "reload" }, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 1, "owner chat learned (pre-seeded)");
   wire.resolveLongPoll([{
     update_id: 101,
     message: {
@@ -1806,6 +1811,249 @@ test("smoke: /stop while idle with a pending collector batch clears it — ⏹�
   assert.equal(sentMessages.length, sentBefore, "no prompt of any kind after the clear");
   assert.ok(!calls.some((c) => c.method === "getFile"), "the cleared file was never downloaded");
 });
+test("smoke: /stop while busy with a pending media batch — the batch is dropped, /stop reaches the bridge (Review Focus #1)", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const fileBytes: Record<string, Uint8Array> = { "files/f1.bin": PNG_BYTES };
+  const calls: { method: string; body: unknown; markdown: string }[] = [];
+  const wire = mediaWire(calls, fileBytes);
+  t.after(wire.restore);
+
+  // busy session (active run) — sessionCtx is what the adapter (and the
+  // handleUpdate stop guard) reads, so the busy fake goes to session_start;
+  // cmdCtxFake is what the /tg replay stores (the bridge sees the same fake).
+  let running = false;
+  const busyCtx = {
+    cwd: "/tmp",
+    mode: "tui",
+    hasUI: true,
+    isIdle: () => !running,
+    abort: () => { running = false; },
+    ui: { notify: () => {} },
+    sessionManager: fakeCtx.sessionManager,
+  };
+  const origCmdCtx = cmdCtxFake;
+  t.after(() => (cmdCtxFake = origCmdCtx));
+  cmdCtxFake = busyCtx;
+  running = true;
+
+  handlers.get("session_start")!({}, busyCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 2, "owner chat learned");
+  wire.resolveLongPoll([{
+    update_id: 101,
+    message: {
+      message_id: 301, date: 1, chat: { id: 42, type: "private" },
+      from: { id: 123456, is_bot: false, first_name: "O" },
+      media_group_id: "g1",
+      document: { file_id: "f1", file_unique_id: "u1", file_name: "img1.png", mime_type: "image/png", file_size: 100 },
+    },
+  }]);
+  await sleep(200); // inside the coalescing window — the batch is still open
+  const beforeDispatches = contentMessages.length;
+  wire.resolveLongPoll([{
+    update_id: 102,
+    message: {
+      message_id: 302, date: 1, chat: { id: 42, type: "private" },
+      from: { id: 123456, is_bot: false, first_name: "O" },
+      text: "/stop",
+    },
+  }]);
+  // /stop is forwarded to the bridge → the active run aborts and the ⏹️ Stopping… ack lands
+  await waitFor(
+    () => calls.some((c) => c.method === "sendMessage" && String((c.body as { text?: string }).text ?? "").includes("⏹️ Stopping…")),
+    "the bridge's ⏹️ Stopping… ack lands",
+    5000,
+  );
+  assert.equal(running, false, "ctx.abort() was called — the active run is stopped");
+  assert.equal(contentMessages.length, beforeDispatches, "the pending batch was never dispatched");
+  assert.equal(calls.filter((c) => c.method === "getFile").length, 0, "the pending batch was never downloaded");
+  assert.ok(!calls.some((c) => c.method === "sendMessage" && (c.body as { text?: string }).text === "⏹️ Cleared queued message(s)."),
+    "no early-clear reply — the stop reached the bridge instead");
+});
+
+test("smoke: /stop while idle with BOTH a pending batch and queued prompts — the queue is cleared by the bridge (Review Focus #1)", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const fileDir = mkdtempSync(join(tmpdir(), "pi-tg-smoke-stopqueue-"));
+  t.after(() => {
+    try { rmSync(fileDir, { recursive: true, force: true }); } catch { /* already gone */ }
+  });
+  const filePath = join(fileDir, "shot.png");
+  writeFileSync(filePath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const calls: { method: string; body: unknown; markdown: string; id?: number; bodyBytes?: Uint8Array }[] = [];
+  const wire = scriptedWire(calls);
+  // Hold m3 (the sendDocument) so a prompt queues while m3 is in flight.
+  let releaseSendDocument!: () => void;
+  wire.holdSendDocument(new Promise<void>((res) => { releaseSendDocument = res; }));
+  // Fake getFile/download for the media item — a small PNG.
+  const realFetch2 = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit): Promise<Response> => {
+    const u = String(url);
+    const method = u.split("/").pop() ?? "";
+    if (method === "getFile") {
+      const body = (init?.body ? JSON.parse(String(init.body)) : {}) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ok: true, result: { file_id: body.file_id, file_path: "files/f1.bin", file_unique_id: "u1", file_size: PNG_BYTES.length } }), { status: 200 });
+    }
+    if (u.includes("/file/bot")) return new Response(PNG_BYTES, { status: 200 });
+    return realFetch2(url, init);
+  }) as typeof fetch;
+  t.after(() => (globalThis.fetch = realFetch2));
+
+  handlers.get("session_start")!({}, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 2, "owner chat learned");
+
+  // drive an agent run — the mirror is in the work phase
+  handlers.get("agent_start")!();
+  await waitFor(() => calls.some((c) => c.method === "sendRichMessageDraft"), "draft spawn");
+
+  // stage a file via the tool so m3 has something to send
+  const tool = registeredTools.find((t) => t.name === "pi_tg_send_file")!;
+  await tool.execute("call-1", { paths: [filePath] }, undefined, undefined, fakeCtx);
+
+  // finish the run — finalize starts (m1→m2→m3) and m3's sendDocument is held
+  handlers.get("message_start")!({ message: { role: "assistant", content: [] } });
+  handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "The answer." }], stopReason: "stop" } });
+  await waitFor(() => calls.some((c) => c.method === "sendDocument"), "m3 sendDocument on the wire (held)");
+
+  // a Telegram prompt arrives while m3 is STILL in flight — it must queue
+  wire.resolveLongPoll([
+    {
+      update_id: 2,
+      message: { message_id: 2, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hello again" },
+    },
+  ]);
+  await waitFor(
+    () => calls.some((c) => c.method === "sendMessage" && String((c.body as { text?: string }).text ?? "").includes("⚡️ Message queued")),
+    "the queued ack goes out",
+  );
+
+  // an album item opens the coalescing window (1.5 s)
+  wire.resolveLongPoll([
+    {
+      update_id: 3,
+      message: {
+        message_id: 301, date: 1, chat: { id: 42, type: "private" },
+        from: { id: 123456, is_bot: false, first_name: "O" },
+        media_group_id: "g1",
+        document: { file_id: "f1", file_unique_id: "u1", file_name: "img1.png", mime_type: "image/png", file_size: 100 },
+      },
+    },
+  ]);
+  await sleep(200); // inside the window
+
+  // /stop arrives — the batch is cleared AND the queue is cleared by the bridge
+  wire.resolveLongPoll([
+    {
+      update_id: 4,
+      message: { message_id: 302, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "/stop" },
+    },
+  ]);
+  await waitFor(
+    () => calls.some((c) => c.method === "sendMessage" && (c.body as { text?: string }).text === "⏹️ Cleared queued message(s)."),
+    "the /stop reply lands",
+    5000,
+  );
+  // let m3 finish — the cleared queue must NOT dispatch
+  releaseSendDocument();
+  await sleep(500);
+  assert.equal(sentMessages.filter((m) => m === "hello again").length, 0, "the queued prompt was cleared by /stop — nothing dispatches after m3");
+  assert.equal(calls.filter((c) => c.method === "getFile").length, 0, "the cleared batch was never downloaded");
+});
+
+test("smoke: a standalone single file + a follow-up text in the same poll batch — the file lands FIRST", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  writeFileSync(cfgPath, JSON.stringify(PAIRED_CFG));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  // A 300 ms-delayed getFile — a standalone dispatch is ASYNC, so a slow
+  // download makes the text-overtaking-the-batch regression deterministic.
+  const calls: { method: string; body: unknown; markdown: string }[] = [];
+  let batch = 0;
+  let resolveLongPoll: ((updates: unknown[]) => void) | undefined;
+  globalThis.fetch = (async (url: string, init?: RequestInit): Promise<Response> => {
+    const u = String(url);
+    const method = u.split("/").pop() ?? "";
+    const body = (init?.body ? JSON.parse(String(init.body)) : {}) as Record<string, unknown>;
+    calls.push({ method, body, markdown: "" });
+    if (method === "getMe")
+      return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: "Tg", username: "tgb" } }), { status: 200 });
+    if (method === "getFile") {
+      await sleep(300);
+      return new Response(JSON.stringify({ ok: true, result: { file_id: body.file_id, file_path: "files/f1.bin", file_unique_id: "u1", file_size: PNG_BYTES.length } }), { status: 200 });
+    }
+    if (u.includes("/file/bot")) return new Response(PNG_BYTES, { status: 200 });
+    if (method === "getUpdates") {
+      batch++;
+      if (batch === 1)
+        return new Response(JSON.stringify({ ok: true, result: [{
+          update_id: 1,
+          message: { message_id: 1, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hi" },
+        }] }), { status: 200 });
+      return new Promise<Response>((resolve, reject) => {
+        const sig = init?.signal;
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (sig) {
+          if (sig.aborted) onAbort();
+          else sig.addEventListener("abort", onAbort, { once: true });
+        }
+        resolveLongPoll = (updates: unknown[]) => resolve(new Response(JSON.stringify({ ok: true, result: updates }), { status: 200 }));
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  }) as typeof fetch;
+  t.after(() => (globalThis.fetch = realFetch));
+
+  handlers.get("session_start")!({}, fakeCtx);
+  await waitFor(() => batch >= 2, "owner chat learned");
+  // ONE long-poll batch: a standalone doc (no media_group_id) followed by a plain text
+  resolveLongPoll!([
+    {
+      update_id: 101,
+      message: {
+        message_id: 301, date: 1, chat: { id: 42, type: "private" },
+        from: { id: 123456, is_bot: false, first_name: "O" },
+        document: { file_id: "f1", file_unique_id: "u1", file_name: "img1.png", mime_type: "image/png", file_size: 100 },
+      },
+    },
+    {
+      update_id: 102,
+      message: {
+        message_id: 302, date: 1, chat: { id: 42, type: "private" },
+        from: { id: 123456, is_bot: false, first_name: "O" },
+        text: "explain this",
+      },
+    },
+  ]);
+  const beforeContent = contentMessages.length;
+  const beforeSent = sentMessages.length;
+  await waitFor(() => sentMessages.slice(beforeSent).includes("explain this"), "the text prompt dispatches", 10000);
+  assert.equal(contentMessages.length, beforeContent + 1, "exactly one batch (the file)");
+  // at the moment the text landed, the batch had already landed — ordering
+  const dispatchedBatch = contentMessages[beforeContent]!;
+  assert.equal(dispatchedBatch.opts && (dispatchedBatch.opts as { expandPromptTemplates?: boolean }).expandPromptTemplates, false, "literal batch dispatch");
+  const content = dispatchedBatch.content as { type: string; text?: string }[];
+  assert.match(content[0]!.text!, /^\[Attached image: .*file-42-301-img1\.png\]$/);
+});
+
 test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped files in m1", async (t) => {
   const realFetch = globalThis.fetch;
   const cfgPath = join(agentDir, "pi-tg.json");

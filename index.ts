@@ -242,13 +242,19 @@ export default function piTelegram(pi: ExtensionAPI): void {
         return saveInboundAttachment(getTempDir(), chatId, item.messageId, bytes, item);
       },
     };
-    // A stale bridge must never dispatch — dispose it before the new instance
-    // replaces it (cancels its queue, its fallback timer and any pending drain).
+    // A stale bridge/collector must never dispatch — dispose them before the
+    // new instance replaces them (cancels the queue, the fallback timer, any
+    // pending drain, and the open coalescing batches).
     bridge?.dispose();
+    mediaCollector?.dispose();
     bridge = new SessionBridge(deps);
     // Inbound media coalescer: the per-chat 1.5 s rolling window that merges
     // a multi-file upload into ONE prompt. Real (unref'd) timers — a pending
     // batch must never hold the process open.
+    // The generation's bridge is captured in the closure: a stale collector
+    // (e.g. one that outlived a torn-down generation) can never dispatch
+    // into a newer generation's bridge.
+    const generationBridge = bridge;
     mediaCollector = new InboundMediaCollector({
       setTimer: (fn, ms) => {
         const t = setTimeout(fn, ms);
@@ -259,7 +265,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // dispatch() never rejects (it catches and posts ⚠️ itself) — returning
       // the promise is what lets flushChat() AWAIT the dispatch, so a
       // follow-up text message lands after the batch (chronological order).
-      onFlush: (batch) => bridge?.dispatch({ kind: "mediaBatchPrompt", ...batch }),
+      onFlush: (batch) => generationBridge.dispatch({ kind: "mediaBatchPrompt", ...batch }),
     });
     if (!token) {
       ui("pi-tg: no bot token — run /tg:config <bot_token>", "warning");
@@ -383,18 +389,31 @@ export default function piTelegram(pi: ExtensionAPI): void {
     if (action.kind === "mediaPrompt") {
       // Inbound media: hand it to the coalescer — standalone singles flush
       // at 0 ms; album/overflow items wait for the 1.5 s rolling window.
-      mediaCollector?.push(action.chatId, action.item);
+      // The standalone path RETURNS the dispatch promise — await it so a
+      // follow-up message can't overtake the file (chronological order).
+      await mediaCollector?.push(action.chatId, action.item);
       return;
     }
-    if (action.kind === "stop" && piAdapter?.isIdle() && !bridge.isCompacting() && mediaCollector?.clearChat(action.chatId)) {
-      // /stop while idle with a pending media batch: drop the batch — there
-      // is no run to abort. The timer is cancelled, so the batch never
-      // dispatches. (Not while a manual compaction is in flight — isIdle()
-      // is true then too, and the stop must reach the compaction.)
-      await out.send(action.chatId, "⏹️ Cleared queued message(s).");
-      return;
-    }
-    if ("chatId" in action) {
+    if (action.kind === "stop") {
+      // /stop ALWAYS discards the pending media batch — it must never be
+      // flushed/dispatched right before the stop. Then: if the bridge has
+      // anything to stop (active run, preflight, manual compaction, queued
+      // prompts) the stop FORWARDS to the bridge — a queued prompt or an
+      // active run must not be left behind. Only an idle bridge with nothing
+      // queued gets the early "Cleared" reply.
+      const clearedMedia = mediaCollector?.clearChat(action.chatId) ?? false;
+      const bridgeHasWork =
+        !piAdapter?.isIdle() ||
+        bridge.isCompacting() ||
+        bridge.hasPendingPrompts() ||
+        bridge.isPreflightInFlight();
+      if (!bridgeHasWork && clearedMedia) {
+        await out.send(action.chatId, "⏹️ Cleared queued message(s).");
+        return;
+      }
+      // Otherwise the stop falls through to the common path (encodeInternal →
+      // the bridge) without any flushChat — the pending batch stays dropped.
+    } else if ("chatId" in action) {
       // A media batch may be open in the coalescing window — flush it and
       // AWAIT the dispatch so the batch lands BEFORE this message
       // (chronological order: the files arrived first).

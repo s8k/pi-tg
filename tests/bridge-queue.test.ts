@@ -490,3 +490,27 @@ test("queued mediaBatchPrompt (finalizing): after finalize, dispatched literally
   assert.equal(p.images, undefined, "non-image batch → no image parts");
   assert.equal(p.expandPromptTemplates, false, "literal — never template-expanded");
 });
+
+test("hasPendingPrompts(): true while prompts are queued behind an in-flight finalize, false once drained", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  assert.equal(bridge.hasPendingPrompts(), false);
+  s.startFinalize();
+  const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick();
+  assert.equal(bridge.hasPendingPrompts(), true, "B is queued behind m3");
+  s.releaseFinalize();
+  await dispatchP;
+  await tick(); await tick(); await tick();
+  assert.equal(bridge.hasPendingPrompts(), false, "the queue is drained once the run starts");
+});
+
+test("isPreflightInFlight(): true between dispatch-now and agent_start, false after settle", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  assert.equal(bridge.isPreflightInFlight(), false);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "now" });
+  assert.equal(bridge.isPreflightInFlight(), true, "preflight is in flight (no agent_start yet)");
+  bridge.onAgentSettled(); // the settle that ends the preflight window
+  assert.equal(bridge.isPreflightInFlight(), false);
+});

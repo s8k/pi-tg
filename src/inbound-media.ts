@@ -67,10 +67,14 @@ export class InboundMediaCollector {
   /**
    * Record one inbound media item.
    * - No open batch AND no mediaGroupId → standalone single: flush at 0 ms.
+   *   Returns the onFlush promise so the caller (index.ts) can await the
+   *   dispatch and keep a follow-up message from overtaking the file.
    * - Otherwise (album, overflow group, or a solo item arriving while a
-   *   batch is open) → append and (re)arm the rolling 1.5 s timer.
+   *   batch is open) → append and (re)arm the rolling 1.5 s timer. Returns
+   *   undefined so the caller does NOT block pollLoop — items 2..N must be
+   *   read while the window is open.
    */
-  push(chatId: number, item: InboundMediaItem): void {
+  push(chatId: number, item: InboundMediaItem): Promise<void> | void {
     if (this.disposed) return;
     const existing = this.pending.get(chatId);
     if (!existing && !item.mediaGroupId) {
@@ -79,11 +83,7 @@ export class InboundMediaCollector {
         items: [item],
         ...(item.caption ? { caption: item.caption } : {}),
       };
-      const result = this.deps.onFlush(batch);
-      if (result && typeof (result as Promise<void>).then === "function") {
-        void (result as Promise<void>).catch(() => {}); // fire-and-forget on the 0 ms path
-      }
-      return;
+      return this.deps.onFlush(batch);
     }
     if (existing) {
       existing.items.push(item);

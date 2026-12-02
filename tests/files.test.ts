@@ -434,3 +434,15 @@ test("preflightAndGroupFiles: surviving files with stale sizes get refreshed sta
   assert.equal(excluded.length, 0);
   assert.equal(batches[0]![0]!.size, 50 * 1024, "size is refreshed from disk");
 });
+
+test("sanitizeInboundFilename: trailing spaces/dots are stripped (NTFS rejects them)", () => {
+  assert.equal(sanitizeInboundFilename("report.", "bin"), "report");
+  assert.equal(sanitizeInboundFilename("notes.  ", "bin"), "notes");
+  assert.equal(sanitizeInboundFilename("file. ", "bin"), "file");
+  // an extension-only name loses its whole trailing part → fallback, never a trailing dot
+  assert.equal(sanitizeInboundFilename(".png", "bin"), "png");
+  // nothing left → attachment.<fallbackExt>
+  assert.equal(sanitizeInboundFilename("... ", "bin"), "attachment.bin");
+  // a normal name is untouched
+  assert.equal(sanitizeInboundFilename("report.xlsx", "bin"), "report.xlsx");
+});

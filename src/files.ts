@@ -242,7 +242,10 @@ export function sanitizeInboundFilename(raw: string | undefined, fallbackExt: st
   const fallback = `attachment.${fallbackExt.replace(/^\./, "") || "bin"}`;
   if (raw === undefined) return fallback;
   const last = raw.split(/[/\\]/).pop() ?? "";
-  const cleaned = last.replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/^[\s.]+/, "");
+  // Leading dots/spaces are stripped (hidden/parent-like names); trailing
+  // dots/spaces are stripped too — NTFS rejects them, so leaving one would
+  // make the write fail even after we "cleaned" the name.
+  const cleaned = last.replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/^[\s.]+/, "").replace(/[\s.]+$/, "");
   if (cleaned === "") return fallback;
   if (cleaned.length <= 120) return cleaned;
   const ext = extname(cleaned);
