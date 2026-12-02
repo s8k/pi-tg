@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="166" viewBox="0 0 860 166" role="img" aria-label="Pi-Tg architecture: Pi Coding Agent and Pi-Tg run locally on your machine and connect directly via outbound HTTPS long polling to your own Telegram Bot and devices, with no open ports and no cloud relay.">
+  <defs>
+    <clipPath id="clip-c1"><rect x="26" y="48" width="148" height="66" rx="10"/></clipPath>
+    <clipPath id="clip-c2"><rect x="206" y="48" width="148" height="66" rx="10"/></clipPath>
+    <clipPath id="clip-c3"><rect x="506" y="48" width="148" height="66" rx="10"/></clipPath>
+  </defs>
+
+  <style>
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+  </style>
+
+  <!-- Left trust boundary: Your Machine (Pi logo blue #4D9ABF) -->
+  <rect x="12" y="22" width="356" height="132" rx="14" fill="#4D9ABF" fill-opacity="0.06" stroke="#4D9ABF" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <rect x="28" y="10" width="166" height="24" rx="12" fill="#4D9ABF"/>
+  <text x="111" y="26" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#FFFFFF">YOUR MACHINE · LOCAL</text>
+
+  <!-- Node 1: Pi Coding Agent -->
+  <rect x="26" y="48" width="148" height="66" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <g clip-path="url(#clip-c1)">
+    <rect x="26" y="48" width="50" height="3.5" fill="#F09082"/>
+    <rect x="76" y="48" width="49" height="3.5" fill="#4D9ABF"/>
+    <rect x="125" y="48" width="49" height="3.5" fill="#F1BE58"/>
+  </g>
+  <text x="100" y="77" text-anchor="middle" font-size="13.5" font-weight="600" fill="#F0F6FC">Pi Coding Agent</text>
+  <text x="100" y="96" text-anchor="middle" font-size="11" fill="#8B949E">Local TUI session</text>
+
+  <!-- Internal bidirectional arrow (Local) -->
+  <g stroke="#8B949E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="181" y1="81" x2="199" y2="81"/>
+    <polyline points="186,76.5 181,81 186,85.5"/>
+    <polyline points="194,76.5 199,81 194,85.5"/>
+  </g>
+
+  <!-- Node 2: Pi-Tg (Pi yellow #F1BE58) -->
+  <rect x="206" y="48" width="148" height="66" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <g clip-path="url(#clip-c2)">
+    <rect x="206" y="48" width="148" height="3.5" fill="#F1BE58"/>
+  </g>
+  <text x="280" y="77" text-anchor="middle" font-size="13.5" font-weight="600" fill="#F0F6FC">Pi-Tg</text>
+  <text x="280" y="96" text-anchor="middle" font-size="11" fill="#8B949E">In-process extension</text>
+
+  <text x="190" y="139" text-anchor="middle" font-size="11" font-weight="500" fill="#7D8590">No open ports · No cloud relay</text>
+
+  <!-- Direct HTTPS bridge (Emerald green #3FB950) -->
+  <g transform="translate(384, 57)">
+    <rect x="1" y="5" width="8" height="6.5" rx="1.5" fill="none" stroke="#3FB950" stroke-width="1.4"/>
+    <path d="M2.7 5 V3.3 a2.3 2.3 0 0 1 4.6 0 V5" fill="none" stroke="#3FB950" stroke-width="1.4" stroke-linecap="round"/>
+  </g>
+  <text x="436" y="67" text-anchor="middle" font-size="11.5" font-weight="700" fill="#3FB950">Direct HTTPS</text>
+  <g stroke="#3FB950" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="378" y1="81" x2="482" y2="81"/>
+    <polyline points="384,75.5 378,81 384,86.5"/>
+    <polyline points="476,75.5 482,81 476,86.5"/>
+  </g>
+  <text x="430" y="100" text-anchor="middle" font-size="10.5" font-weight="500" fill="#7D8590">outbound polling</text>
+
+  <!-- Right trust boundary: Telegram (#2AABEE / #229ED9) -->
+  <rect x="492" y="22" width="356" height="132" rx="14" fill="#2AABEE" fill-opacity="0.05" stroke="#2AABEE" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <rect x="508" y="10" width="96" height="24" rx="12" fill="#229ED9"/>
+  <text x="556" y="26" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#FFFFFF">TELEGRAM</text>
+
+  <!-- Node 3: Your Bot -->
+  <rect x="506" y="48" width="148" height="66" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <g clip-path="url(#clip-c3)">
+    <rect x="506" y="48" width="148" height="3.5" fill="#2AABEE"/>
+  </g>
+  <text x="580" y="77" text-anchor="middle" font-size="13.5" font-weight="600" fill="#F0F6FC">Your Bot</text>
+  <text x="580" y="96" text-anchor="middle" font-size="11" fill="#8B949E">Telegram Bot API</text>
+
+  <!-- Internal bidirectional arrow (Telegram) -->
+  <g stroke="#8B949E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="661" y1="81" x2="679" y2="81"/>
+    <polyline points="666,76.5 661,81 666,85.5"/>
+    <polyline points="674,76.5 679,81 674,85.5"/>
+  </g>
+
+  <!-- Node 4: Your Devices -->
+  <rect x="686" y="48" width="148" height="66" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
+  <text x="760" y="77" text-anchor="middle" font-size="13.5" font-weight="600" fill="#F0F6FC">Your Devices</text>
+  <text x="760" y="96" text-anchor="middle" font-size="11" fill="#8B949E">Phone &amp; Desktop</text>
+
+  <text x="670" y="139" text-anchor="middle" font-size="11" font-weight="500" fill="#7D8590">Owner-only · Your own bot token</text>
+</svg>
