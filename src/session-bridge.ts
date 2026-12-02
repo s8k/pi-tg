@@ -535,6 +535,35 @@ export class SessionBridge {
   }
 
   /**
+   * B6: reject a prompt while a MANUAL compaction is in flight — pi's
+   * prompt() throws in that window ("Cannot submit a prompt while compaction
+   * is in progress") and isIdle() is still true there, so without this gate
+   * the prompt would be silently lost (the rejection is invisible to
+   * extensions: the ExtensionAPI sendUserMessage discards the promise) and
+   * the early draft would orphan forever (its heartbeat keeps re-sending it
+   * past the ~30 s draft expiry). Sends the notice + re-raises the same compact
+   * draft (a plain send dismisses it) so the caller can bail.
+   * NOTE: in-run AUTO-compaction must NOT be gated — pi's guard is
+   * manual-only, and a prompt there is steer-queued and delivered after the
+   * compact (see spec C-section note).
+   */
+  private async rejectCompactingPrompt(chatId: number): Promise<void> {
+    const { out } = this.deps;
+    await out.send(
+      chatId,
+      "🗜 Compaction already in progress — resend your prompt after it finishes"
+    );
+    // A plain send dismisses the pending rich draft (Bot API behavior —
+    // field report: the "Compacting context…" draft vanished until the next
+    // heartbeat tick). Re-raise the SAME draft immediately so it comes back
+    // right after the rejection. Re-read the state: compact may have finished
+    // during the awaited send (then there is no draft to restore).
+    const c = this.compactState;
+    if (c && c.draftId !== 0)
+      void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+  }
+
+  /**
    * The shared dispatch rule: busy → steer now; finalizing/starting/queued →
    * queue (sync push + drain kick, then the queued ack); idle & ready → start
    * the run with "now". The queued branch deliberately does NOT call
@@ -546,6 +575,15 @@ export class SessionBridge {
     text: string,
     opts?: { images?: PiImageInput[]; expandPromptTemplates?: boolean },
   ): Promise<void> {
+    // B6: a manual compaction may have STARTED since the caller's own gate
+    // ran — never submit into that window. The check itself runs SYNCHRONOUSLY
+    // so the queued push in branch 2 stays synchronous (the "queued
+    // synchronously" contract — the push must precede any await) — the
+    // B6 send happens only in the compacting case (see rejectCompactingPrompt).
+    if (this.compactState) {
+      await this.rejectCompactingPrompt(chatId);
+      return;
+    }
     const { pi, out } = this.deps;
     const withOpts = (): { images?: PiImageInput[]; expandPromptTemplates?: boolean } => ({
       ...(opts?.images ? { images: opts.images } : {}),
@@ -985,19 +1023,7 @@ export class SessionBridge {
         // manual-only, and a prompt there is steer-queued and delivered
         // after the compact (see spec C-section note).
         if (this.compactState) {
-          await out.send(
-            action.chatId,
-            "🗜 Compaction already in progress — resend your prompt after it finishes"
-          );
-          // A plain send dismisses the pending rich draft (Bot API behavior —
-          // field report: the "Compacting context…" draft vanished until the
-          // next heartbeat tick). Re-raise the SAME draft immediately so it
-          // comes back right after the rejection. Re-read the state: compact
-          // may have finished during the awaited send (then there is no
-          // draft to restore).
-          const c = this.compactState;
-          if (c && c.draftId !== 0)
-            void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+          await this.rejectCompactingPrompt(action.chatId);
           return;
         }
         await this.submitOrQueuePrompt(action.chatId, action.text);
@@ -1007,13 +1033,7 @@ export class SessionBridge {
         // B6: identical gate to the text path — never download or prompt
         // while a MANUAL compaction is in flight.
         if (this.compactState) {
-          await out.send(
-            action.chatId,
-            "🗜 Compaction already in progress — resend your prompt after it finishes"
-          );
-          const c = this.compactState;
-          if (c && c.draftId !== 0)
-            void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+          await this.rejectCompactingPrompt(action.chatId);
           return;
         }
         if (!this.deps.downloadAttachment) {
@@ -1030,10 +1050,19 @@ export class SessionBridge {
           // session_shutdown) — never download the remaining files, and never
           // prompt into a generation that is gone.
           if (this.disposed) return;
+          // A manual compaction may have STARTED while the previous file was
+          // downloading (pi.isIdle() stays true during manual compaction) —
+          // stop downloading early and let the post-loop B6 gate reject the
+          // batch (the prompt must never reach pi's compaction guard).
+          if (this.compactState) break;
           try {
             const att = await this.deps.downloadAttachment(item, action.chatId);
             saved.push({ att });
           } catch (err) {
+            // The bridge may be disposed WHILE the download rejects (after
+            // the await settled but before this catch runs) — a torn-down
+            // generation must never post the warning or mutate anything.
+            if (this.disposed) return;
             const msg = err instanceof Error ? err.message : String(err);
             const label = item.filename ?? item.mediaKind;
             await out.send(action.chatId, `⚠️ ${label}: ${msg}`, { parseMode: null }).catch(() => {});
@@ -1042,6 +1071,15 @@ export class SessionBridge {
         // Re-check the disposed flag after the whole download loop: the last
         // await may have landed after teardown.
         if (this.disposed) return;
+        // Re-check the B6 guard: manual compaction may have started during the
+        // downloads (10–15 files can take several seconds). The post-loop gate
+        // sends the B6 notice and bails instead of submitting into pi's
+        // compaction guard — which would throw inside fire-and-forget
+        // sendUserMessage and silently lose the whole batch.
+        if (this.compactState) {
+          await this.rejectCompactingPrompt(action.chatId);
+          return;
+        }
         if (saved.length === 0) return; // everything failed — no prompt, no spinner
         // Attachment lines in arrival order; only magic-byte-verified raster
         // images (isImage) become inline image parts — everything else is a

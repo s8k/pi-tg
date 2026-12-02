@@ -1735,7 +1735,10 @@ test("smoke: a plain text message while a media_group_id batch is open flushes t
   await sleep(200); // inside the window — the batch is still open
   const beforeDispatches = contentMessages.length;
   const sentBefore = sentMessages.length;
-  // the owner types a plain text message while the batch is open
+  // the owner types a plain text message while the batch is open — wait for
+  // the poller to re-enter (batch 3 hangs) BEFORE resolving it, so the
+  // update never races the poll-loop re-entry
+  await waitFor(() => wire.getUpdatesCount() >= 3, "the poller re-entered after the album item");
   wire.resolveLongPoll([{
     update_id: 102,
     message: {
@@ -1778,7 +1781,7 @@ test("smoke: /stop while idle with a pending collector batch clears it — ⏹�
   t.after(wire.restore);
 
   handlers.get("session_start")!({ reason: "reload" }, fakeCtx);
-  await waitFor(() => wire.getUpdatesCount() >= 1, "owner chat learned (pre-seeded)");
+  await waitFor(() => wire.getUpdatesCount() >= 2, "batch issued (pre-seeded)");
   wire.resolveLongPoll([{
     update_id: 101,
     message: {
@@ -1789,7 +1792,9 @@ test("smoke: /stop while idle with a pending collector batch clears it — ⏹�
     },
   }]);
   await sleep(200); // inside the window
-  // the owner sends /stop while idle
+  // the owner sends /stop while idle — wait for the poller to re-enter
+  // (batch 3 hangs) BEFORE resolving it
+  await waitFor(() => wire.getUpdatesCount() >= 3, "the poller re-entered after the album item");
   wire.resolveLongPoll([{
     update_id: 102,
     message: {
@@ -1857,6 +1862,8 @@ test("smoke: /stop while busy with a pending media batch — the batch is droppe
   }]);
   await sleep(200); // inside the coalescing window — the batch is still open
   const beforeDispatches = contentMessages.length;
+  // wait for the poller to re-enter (batch 3 hangs) BEFORE resolving the /stop update
+  await waitFor(() => wire.getUpdatesCount() >= 3, "the poller re-entered after the album item");
   wire.resolveLongPoll([{
     update_id: 102,
     message: {
@@ -1872,6 +1879,9 @@ test("smoke: /stop while busy with a pending media batch — the batch is droppe
     5000,
   );
   assert.equal(running, false, "ctx.abort() was called — the active run is stopped");
+  // wait past the coalescing window — the cleared batch's timer is cancelled,
+  // so the batch must NEVER fire (not just "not yet fired")
+  await sleep(1700);
   assert.equal(contentMessages.length, beforeDispatches, "the pending batch was never dispatched");
   assert.equal(calls.filter((c) => c.method === "getFile").length, 0, "the pending batch was never downloaded");
   assert.ok(!calls.some((c) => c.method === "sendMessage" && (c.body as { text?: string }).text === "⏹️ Cleared queued message(s)."),
@@ -1940,6 +1950,8 @@ test("smoke: /stop while idle with BOTH a pending batch and queued prompts — t
     () => calls.some((c) => c.method === "sendMessage" && String((c.body as { text?: string }).text ?? "").includes("⚡️ Message queued")),
     "the queued ack goes out",
   );
+  // wait for the poller to re-enter (batch 3 hangs) BEFORE resolving it
+  await waitFor(() => wire.getUpdatesCount() >= 3, "the poller re-entered after the queued prompt");
 
   // an album item opens the coalescing window (1.5 s)
   wire.resolveLongPoll([
@@ -1955,7 +1967,9 @@ test("smoke: /stop while idle with BOTH a pending batch and queued prompts — t
   ]);
   await sleep(200); // inside the window
 
-  // /stop arrives — the batch is cleared AND the queue is cleared by the bridge
+  // /stop arrives — the batch is cleared AND the queue is cleared by the bridge —
+  // wait for the poller to re-enter (batch 4 hangs) before resolving the /stop update
+  await waitFor(() => wire.getUpdatesCount() >= 4, "the poller re-entered after the album item");
   wire.resolveLongPoll([
     {
       update_id: 4,
@@ -1967,9 +1981,11 @@ test("smoke: /stop while idle with BOTH a pending batch and queued prompts — t
     "the /stop reply lands",
     5000,
   );
-  // let m3 finish — the cleared queue must NOT dispatch
+  // let m3 finish — the cleared queue must NOT dispatch. Wait past the
+  // coalescing window — the cleared batch's timer is cancelled, so the
+  // batch must NEVER fire (not just "not yet fired").
   releaseSendDocument();
-  await sleep(500);
+  await sleep(1700);
   assert.equal(sentMessages.filter((m) => m === "hello again").length, 0, "the queued prompt was cleared by /stop — nothing dispatches after m3");
   assert.equal(calls.filter((c) => c.method === "getFile").length, 0, "the cleared batch was never downloaded");
 });
@@ -2020,7 +2036,6 @@ test("smoke: a standalone single file + a follow-up text in the same poll batch 
     }
     return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
   }) as typeof fetch;
-  t.after(() => (globalThis.fetch = realFetch));
 
   handlers.get("session_start")!({}, fakeCtx);
   await waitFor(() => batch >= 2, "owner chat learned");
@@ -2187,3 +2202,121 @@ test("smoke: a Telegram prompt sent while m3 is in flight queues, then dispatche
   );
 });
 
+
+// ── Lifecycle: re-entry + /tg:unpair with an open album batch ──
+
+test("smoke: startPolling() re-entry (/reload) while an album batch is open — the old collector is disposed and the stale batch never dispatches", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  // Pre-seed the owner chat (reload path) — no learn prompt.
+  writeFileSync(cfgPath, JSON.stringify({ ...PAIRED_CFG, ownerChatId: 42 }));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const fileBytes: Record<string, Uint8Array> = { "files/f1.bin": PNG_BYTES };
+  const calls: { method: string; body: unknown; markdown: string }[] = [];
+  const wire = mediaWire(calls, fileBytes, false); // no learn prompt — the owner chat is pre-seeded
+  t.after(wire.restore);
+
+  handlers.get("session_start")!({ reason: "reload" }, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 2, "batch issued (pre-seeded)");
+  // an album item opens the coalescing window (1.5 s)
+  wire.resolveLongPoll([{
+    update_id: 101,
+    message: {
+      message_id: 301, date: 1, chat: { id: 42, type: "private" },
+      from: { id: 123456, is_bot: false, first_name: "O" },
+      media_group_id: "g1",
+      document: { file_id: "f1", file_unique_id: "u1", file_name: "img1.png", mime_type: "image/png", file_size: 100 },
+    },
+  }]);
+  await sleep(200); // inside the window — the batch is still open
+  const beforeDispatches = contentMessages.length;
+  // /reload — the NEW generation boots (startPolling re-entry): the old
+  // collector (and its 1.5 s timer) is disposed before the new one replaces it.
+  handlers.get("session_start")!({ reason: "reload" }, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 3, "the new generation is polling");
+  // wait past the coalescing window — the stale batch must NEVER flush
+  await sleep(1700);
+  assert.equal(contentMessages.length, beforeDispatches, "the stale batch never dispatches into the new generation");
+  assert.equal(calls.filter((c) => c.method === "getFile").length, 0, "the stale batch was never downloaded");
+});
+
+test("smoke: /tg:unpair while an album batch is open — the batch never dispatches, and re-pairing still accepts attachments", async (t) => {
+  const realFetch = globalThis.fetch;
+  const cfgPath = join(agentDir, "pi-tg.json");
+  const before = readFileSync(cfgPath, "utf-8");
+  // Pre-seed the owner chat (reload path) — no learn prompt.
+  writeFileSync(cfgPath, JSON.stringify({ ...PAIRED_CFG, ownerChatId: 42 }));
+  t.after(() => {
+    writeFileSync(cfgPath, before);
+    handlers.get("session_shutdown")!();
+    globalThis.fetch = realFetch;
+  });
+  const fileBytes: Record<string, Uint8Array> = { "files/f1.bin": PNG_BYTES };
+  const calls: { method: string; body: unknown; markdown: string }[] = [];
+  const wire = mediaWire(calls, fileBytes, false); // no learn prompt — the owner chat is pre-seeded
+  t.after(wire.restore);
+
+  handlers.get("session_start")!({ reason: "reload" }, fakeCtx);
+  await waitFor(() => wire.getUpdatesCount() >= 2, "batch issued (pre-seeded)");
+  // an album item opens the coalescing window (1.5 s)
+  wire.resolveLongPoll([{
+    update_id: 101,
+    message: {
+      message_id: 301, date: 1, chat: { id: 42, type: "private" },
+      from: { id: 123456, is_bot: false, first_name: "O" },
+      media_group_id: "g1",
+      document: { file_id: "f1", file_unique_id: "u1", file_name: "img1.png", mime_type: "image/png", file_size: 100 },
+    },
+  }]);
+  await sleep(200); // inside the window — the batch is still open
+  // /tg:unpair while the batch is open — the batch must be dropped WITHOUT
+  // disposing the collector (the handler keeps pollLoop + collector alive)
+  await tgUnpairCommand!.handler("", fakeCtx);
+  const beforeDispatches = contentMessages.length;
+  const sentBefore = sentMessages.length;
+  // wait past the coalescing window — the cleared batch must NEVER dispatch
+  await sleep(1700);
+  assert.equal(contentMessages.length, beforeDispatches, "the unpaired batch never dispatches");
+  assert.equal(sentMessages.length, sentBefore, "no prompt of any kind after the unpair");
+  assert.equal(calls.filter((c) => c.method === "getFile").length, 0, "the unpaired batch was never downloaded");
+
+  // re-pair: the owner sends /start — the pair flow must rebind the bot
+  await waitFor(() => wire.getUpdatesCount() >= 3, "the poller re-entered after the album item");
+  wire.resolveLongPoll([{
+    update_id: 102,
+    message: {
+      message_id: 302, date: 1, chat: { id: 42, type: "private" },
+      from: { id: 123456, is_bot: false, first_name: "O" },
+      text: "/start",
+    },
+  }]);
+  await waitFor(() => {
+    try {
+      const c = JSON.parse(readFileSync(cfgPath, "utf-8")) as { ownerId?: number; ownerChatId?: number };
+      return c.ownerId === 123456 && c.ownerChatId === 42;
+    } catch { return false; }
+  }, "the bot is paired again");
+  // a NEW attachment must be accepted by the cleared (not disposed) collector
+  await waitFor(() => wire.getUpdatesCount() >= 4, "the poller re-entered after the pair");
+  const beforeRepair = contentMessages.length;
+  wire.resolveLongPoll([{
+    update_id: 103,
+    message: {
+      message_id: 303, date: 1, chat: { id: 42, type: "private" },
+      from: { id: 123456, is_bot: false, first_name: "O" },
+      media_group_id: "g1",
+      document: { file_id: "f1", file_unique_id: "u1", file_name: "img2.png", mime_type: "image/png", file_size: 100 },
+    },
+  }]);
+  await waitFor(
+    () => contentMessages.length > beforeRepair,
+    "the re-paired bot accepts a new attachment (the collector was cleared, not disposed)",
+    10000,
+  );
+  assert.equal(contentMessages.length, beforeRepair + 1, "exactly one batch prompt for the re-paired album");
+});

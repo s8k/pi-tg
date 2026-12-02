@@ -83,7 +83,15 @@ export class InboundMediaCollector {
         items: [item],
         ...(item.caption ? { caption: item.caption } : {}),
       };
-      return this.deps.onFlush(batch);
+      const result = this.deps.onFlush(batch);
+      // The caller may invoke push() without awaiting the returned promise
+      // (a fire-and-forget caller in the polling loop). Detach the internal
+      // .catch(() => {}) guard so a rejecting onFlush can never surface as an
+      // unhandled rejection — errors are already isolated inside
+      // bridge.dispatch, matching the flushChat() timer path.
+      if (result && typeof (result as Promise<void>).then === "function")
+        return Promise.resolve(result as Promise<void>).catch(() => {});
+      return result;
     }
     if (existing) {
       existing.items.push(item);
@@ -123,6 +131,22 @@ export class InboundMediaCollector {
       return (result as Promise<void>).then(() => true);
     }
     return Promise.resolve(true);
+  }
+
+  /**
+   * Drop every open batch WITHOUT flushing and WITHOUT disposing the
+   * collector — the collector stays usable after it (e.g. /tg:unpair: the
+   * owner is out, but re-pairing must accept new attachments). Returns the
+   * number of batches dropped.
+   */
+  clearAll(): number {
+    let dropped = 0;
+    for (const [chatId, entry] of this.pending) {
+      if (entry.timer !== undefined) this.deps.clearTimer(entry.timer);
+      this.pending.delete(chatId);
+      dropped++;
+    }
+    return dropped;
   }
 
   /** Drop the open batch WITHOUT flushing (e.g. /stop while idle). True iff a batch was dropped. */

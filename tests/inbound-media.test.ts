@@ -184,6 +184,25 @@ test("dispose: cancels all timers across all chats, drops pending items, ignores
   assert.equal(flushed.length, 0, "pushes after dispose are ignored");
 });
 
+test("clearAll: drops every open batch across chats WITHOUT disposing the collector", () => {
+  const h = makeHarness();
+  const flushed: InboundMediaBatch[] = [];
+  const c = new InboundMediaCollector({ ...h, onFlush: (b) => { flushed.push(b); } });
+  c.push(7, item(1, { mediaGroupId: "g1" }));
+  c.push(9, item(2, { mediaGroupId: "g2" }));
+  assert.equal(c.clearAll(), 2, "both open batches are dropped");
+  assert.equal(c.hasPending(7), false);
+  assert.equal(c.hasPending(9), false);
+  h.advance(60_000);
+  assert.equal(flushed.length, 0, "all timers cancelled — nothing flushes");
+  // the collector is NOT disposed — re-pairing accepts new attachments
+  assert.equal(c.push(7, item(3, { mediaGroupId: "g3" })), undefined);
+  assert.equal(c.hasPending(7), true, "a new batch opens after clearAll");
+  h.advance(MEDIA_COALESCE_MS);
+  assert.equal(flushed.length, 1, "the new batch flushes after the window");
+  assert.equal(flushed[0]!.items[0]!.messageId, 3);
+});
+
 test("coalesceMs override shortens the window", () => {
   const h = makeHarness();
   const flushed: InboundMediaBatch[] = [];
@@ -211,14 +230,16 @@ test("chats are isolated: one chat's batch never affects another", () => {
 
 test("standalone single: push returns the onFlush promise so the caller can await the dispatch (ordering)", async () => {
   const h = makeHarness();
+  let resolveFlush!: () => void;
   let resolved = false;
   const c = new InboundMediaCollector({
     ...h,
-    onFlush: () => new Promise<void>((r) => setTimeout(() => { resolved = true; r(); }, 10)),
+    onFlush: () => new Promise<void>((r) => { resolveFlush = () => { resolved = true; r(); }; }),
   });
   const p = c.push(7, item(1));
   assert.ok(p instanceof Promise, "the 0 ms standalone path returns a promise");
   assert.equal(resolved, false, "nothing has happened yet — the promise is in flight");
+  resolveFlush(); // deterministic: resolve the dispatch, no timers
   await p;
   assert.equal(resolved, true, "awaiting the returned promise waits for the dispatch to finish");
 });
@@ -229,5 +250,28 @@ test("album/overflow path: push returns undefined (the caller must not block pol
   const c = new InboundMediaCollector({ ...h, onFlush: (b) => { flushed.push(b); } });
   assert.equal(c.push(7, item(1, { mediaGroupId: "g1" })), undefined);
   assert.equal(c.push(7, item(2, { mediaGroupId: "g1" })), undefined);
+  assert.equal(c.hasPending(7), true);
+  // an overflow group (items 11..20 → g2) while g1 is open: undefined + appended
+  assert.equal(c.push(7, item(3, { mediaGroupId: "g2" })), undefined);
   assert.equal(flushed.length, 0);
+  // a trailing solo item (no mediaGroupId) while g1 is open: undefined + appended
+  assert.equal(c.push(7, item(4)), undefined);
+  assert.equal(flushed.length, 0);
+  // both append to the open batch — one flush for all four items
+  h.advance(MEDIA_COALESCE_MS);
+  assert.equal(flushed.length, 1);
+  assert.deepEqual(flushed[0]!.items.map((i) => i.messageId), [1, 2, 3, 4]);
+});
+
+test("push on a rejecting onFlush never produces an unhandled rejection (detached caller)", async () => {
+  const h = makeHarness();
+  const c = new InboundMediaCollector({
+    ...h,
+    onFlush: () => Promise.reject(new Error("dispatch died")),
+  });
+  const p = c.push(7, item(1));
+  assert.ok(p instanceof Promise, "the 0 ms standalone path returns a promise");
+  await p; // a detached caller must not crash on the rejection
+  // and the awaited return value never rejects either
+  await assert.doesNotReject(p);
 });

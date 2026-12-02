@@ -249,8 +249,17 @@ export function sanitizeInboundFilename(raw: string | undefined, fallbackExt: st
   if (cleaned === "") return fallback;
   if (cleaned.length <= 120) return cleaned;
   const ext = extname(cleaned);
-  if (ext.length >= 120) return cleaned.slice(0, 120); // degenerate: the extension alone is too long
-  return cleaned.slice(0, 120 - ext.length) + ext;
+  if (ext.length >= 120) {
+    // Degenerate: the extension alone is too long — take the first 120
+    // chars and re-strip (the slice may land on a space/dot, and NTFS
+    // rejects those), falling back if nothing survives.
+    const degenerate = cleaned.slice(0, 120).replace(/[\s.]+$/, "");
+    return degenerate === "" ? fallback : degenerate;
+  }
+  // The slice may land on a space/dot (e.g. "aaaa… ") — strip again so the
+  // capped name is NTFS-safe; fall back if nothing survives the strip.
+  const truncated = cleaned.slice(0, 120 - ext.length).replace(/[\s.]+$/, "");
+  return truncated === "" ? fallback : truncated + ext;
 }
 
 /**

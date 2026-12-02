@@ -439,10 +439,26 @@ test("sanitizeInboundFilename: trailing spaces/dots are stripped (NTFS rejects t
   assert.equal(sanitizeInboundFilename("report.", "bin"), "report");
   assert.equal(sanitizeInboundFilename("notes.  ", "bin"), "notes");
   assert.equal(sanitizeInboundFilename("file. ", "bin"), "file");
-  // an extension-only name loses its whole trailing part → fallback, never a trailing dot
+  // an extension-only name: leading dots are stripped → "png" (NOT the fallback)
   assert.equal(sanitizeInboundFilename(".png", "bin"), "png");
   // nothing left → attachment.<fallbackExt>
   assert.equal(sanitizeInboundFilename("... ", "bin"), "attachment.bin");
+  // leading/trailing dots & spaces around a valid extension are stripped,
+  // the extension survives
+  assert.equal(sanitizeInboundFilename("  report.xlsx.  ", "bin"), "report.xlsx");
   // a normal name is untouched
   assert.equal(sanitizeInboundFilename("report.xlsx", "bin"), "report.xlsx");
+});
+
+test("sanitizeInboundFilename: >120-char truncation never lands on a space/dot (NTFS)", () => {
+  // slice(0, 120) lands exactly on a stretch of spaces right after the a's
+  const spaced = sanitizeInboundFilename("a".repeat(119) + "   " + "b".repeat(10), "bin");
+  assert.ok(spaced.length <= 120, `spaced length ${spaced.length} ≤ 120`);
+  assert.ok(!/[\s.]$/.test(spaced), `must not end with a space/dot: ${JSON.stringify(spaced.slice(-5))}`);
+  assert.equal(spaced, "a".repeat(119));
+  // the degenerate extension-only branch: slice(0, 120) lands on a dot
+  const dotted = sanitizeInboundFilename("a".repeat(119) + "." + "b".repeat(150), "bin");
+  assert.ok(dotted.length <= 120, `dotted length ${dotted.length} ≤ 120`);
+  assert.ok(!/[\s.]$/.test(dotted), `must not end with a space/dot: ${JSON.stringify(dotted.slice(-5))}`);
+  assert.equal(dotted, "a".repeat(119));
 });

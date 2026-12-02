@@ -665,6 +665,13 @@ export default function piTelegram(pi: ExtensionAPI): void {
     cfg.ownerId = undefined;
     cfg.ownerChatId = undefined;
     ownerChatId = undefined; // Mirror must stop posting to the stale chat
+    // Drop any open coalescing batches — an album that arrived < 1.5 s before
+    // this unpair must never flush now (the owner is gone; the batch would
+    // dispatch into an unpaired session). Use clearAll(), NOT dispose(): the
+    // /tg:unpair handler deliberately keeps the live pollLoop + mediaCollector
+    // alive waiting for a new /start — the collector must remain usable after
+    // re-pairing.
+    mediaCollector?.clearAll();
     // sentMessageIds are CHAT-scoped (message_id is per-chat; "Clear chat"
     // deletes them against the current chatId). The chat is going away, so drop
     // the ids — reset the LIVE tracker too, since persist() re-syncs
