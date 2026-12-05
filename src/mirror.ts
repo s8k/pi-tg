@@ -1673,39 +1673,92 @@ export class Mirror {
    */
   async moveDraftToBottom(): Promise<void> {
     if (this.phase !== "work" || this.endKind !== undefined) return;
-    if (!this.hasLiveDraft()) return;
+    // Mid-steer FILE flush (unified upload design): when staged files ride
+    // along with the steer, the flush ([segment → SILENT deliverFiles replying
+    // to the segment]) serializes onto finalizeChain — a slow upload never
+    // holds back the fast steered turn, and the steered answer never lands
+    // ahead of the in-flight upload. finalizingCount is bumped SYNCHRONOUSLY
+    // so any immediate post-steer draft is held by ensureDraft() until the
+    // chain drains.
+    const hasFiles = this.stagedFiles.length > 0;
+    const chainBusy = this.finalizingCount > 0;
+    if (!hasFiles && !chainBusy) {
+      // fast path — unchanged: no files, no chain busy
+      if (!this.hasLiveDraft()) return;
+      const chatId = this.deps.getChatId();
+      if (chatId === undefined) return;
+      this.movingDraft = true;
+      const segment = this.content({ kind: "queued" }); // blocks + tail + marker
+      this.log = [];
+      this.tail = "";
+      this.draftId = 0; // retire — the fresh draft goes out AFTER the segment
+      this.pending.clear();
+      this.forceNext = true; // the first post-move draft send breaks through the stream window
+      this.stopHeartbeat();
+      this.clearErrorSettle();
+      try {
+        // Settle the draft pipeline BEFORE the segment (same as pauseForDialog):
+        // an update in flight (or waiting on the drain timer) that would land
+        // AFTER the segment revives the draft (same stable id) in its ORIGINAL
+        // position.
+        if (this.drainTimer !== undefined) {
+          this.deps.clearTimer(this.drainTimer);
+          this.drainTimer = undefined;
+        }
+        if (this.inflight) await this.inflight;
+        try {
+          await this.sendPersistent(chatId, segment, { disableNotification: true }); // this send also clears the draft
+        } catch {
+          // best effort — the run continues regardless; if the segment failed
+          // after all retries the old draft survives (the next update updates
+          // it in place until the ~30 s ephemeral expiry)
+        }
+      } finally {
+        this.movingDraft = false;
+        this.requestUpdate(); // fresh spinner draft — BELOW the segment (the bottom of the chat)
+      }
+      return;
+    }
+
+    if (!this.hasLiveDraft() && !hasFiles) return; // nothing to segment, nothing to flush
     const chatId = this.deps.getChatId();
     if (chatId === undefined) return;
-    this.movingDraft = true;
-    const segment = this.content({ kind: "queued" }); // blocks + tail + marker
+    const segment = this.hasLiveDraft() ? this.content({ kind: "queued" }) : [];
+    const files = this.stagedFiles.map((s) => s.file);
+    // synchronous pre-steer reset (the chain sends from the snapshots only)
     this.log = [];
     this.tail = "";
-    this.draftId = 0; // retire — the fresh draft goes out AFTER the segment
+    this.stagedFiles = [];
+    this.draftId = 0;
     this.pending.clear();
-    this.forceNext = true; // the first post-move draft send breaks through the stream window
+    this.forceNext = true;
     this.stopHeartbeat();
     this.clearErrorSettle();
-    try {
-      // Settle the draft pipeline BEFORE the segment (same as pauseForDialog):
-      // an update in flight (or waiting on the drain timer) that would land
-      // AFTER the segment revives the draft (same stable id) in its ORIGINAL
-      // position.
-      if (this.drainTimer !== undefined) {
-        this.deps.clearTimer(this.drainTimer);
-        this.drainTimer = undefined;
-      }
-      if (this.inflight) await this.inflight;
-      try {
-        await this.sendPersistent(chatId, segment, { disableNotification: true }); // this send also clears the draft
-      } catch {
-        // best effort — the run continues regardless; if the segment failed
-        // after all retries the old draft survives (the next update updates
-        // it in place until the ~30 s ephemeral expiry)
-      }
-    } finally {
-      this.movingDraft = false;
-      this.requestUpdate(); // fresh spinner draft — BELOW the segment (the bottom of the chat)
+    if (this.drainTimer !== undefined) {
+      this.deps.clearTimer(this.drainTimer);
+      this.drainTimer = undefined;
     }
+    const prevInflight = this.inflight;
+    this.finalizingCount++; // hold post-steer spinner drafts until the chain drains
+    const chain = this.finalizeChain.then(async () => {
+      try {
+        if (prevInflight) await prevInflight;
+        let segmentMsgId: number | undefined;
+        if (segment.length > 0) {
+          segmentMsgId = await this.sendPersistent(chatId, segment, { disableNotification: true }).catch(() => undefined);
+        }
+        if (files.length > 0) {
+          // SILENT flush — the user's phone must not buzz mid-run; m3 replies
+          // to the queued segment so the upload thread stays anchored.
+          await this.deliverFiles(chatId, files, { silent: true, replyToId: segmentMsgId });
+        }
+      } finally {
+        this.finalizingCount--;
+        if (this.phase === "work") this.startRunDraft(); // fresh spinner — BELOW the segment/upload
+      }
+    });
+    this.finalizeChain = chain.catch(() => {});
+    await chain;
   }
 
   /**

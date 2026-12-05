@@ -274,7 +274,7 @@ test("pauseForDialog mid-run: staged files survive and send at the final finaliz
   assert.equal(files[0]?.files?.[0]?.filename, "shot.png");
 });
 
-test("moveDraftToBottom mid-run: staged files survive and send at the final finalize", async () => {
+test("moveDraftToBottom mid-run: staged files flush immediately behind the queued segment (silent, replying to segment)", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
   const m = new Mirror(h.deps);
   m.onAgentStart();
@@ -283,10 +283,21 @@ test("moveDraftToBottom mid-run: staged files survive and send at the final fina
   m.stageFile(file("shot.png"), "/proj/shot.png");
   await m.moveDraftToBottom();
   await tick();
-  await driveConfirm(m, "The answer is 42.");
 
-  const files = filesCalls(h);
-  assert.equal(files.length, 1, "the file survived the move and delivered at finalize");
+  // flushed DURING the move — not held back to the final finalize
+  const flushed = filesCalls(h);
+  assert.equal(flushed.length, 1, "the file flushed immediately behind the queued segment");
+  assert.equal(flushed[0]!.opts?.disableNotification, true, "the mid-steer flush is silent — the phone must not buzz");
+  const seg = richCalls(h)[0]!;
+  assert.ok((seg.text ?? "").includes("⚡️ Processing queued message…"), "the segment went out");
+  assert.equal(flushed[0]!.opts?.replyToId, seg.messageId, "the flush replies to the queued segment");
+
+  await driveConfirm(m, "The answer is 42.");
+  const after = filesCalls(h);
+  assert.equal(after.length, 1, "driveConfirm does NOT re-send the already-flushed file");
+  const m2 = richCalls(h).at(-1)!;
+  assert.ok((m2.text ?? "").includes("The answer is 42."), "the post-steer answer still lands");
+  assert.ok(!m2.opts?.disableNotification, "post-steer m2 notifies (snap.files is empty)");
 });
 
 test("400 on sendFileBatch: m1 + m2 remain delivered, m3 is not retried, and plain ⚠️ lines are sent", async () => {

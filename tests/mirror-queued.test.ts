@@ -5,13 +5,27 @@
 // controlled: no position parameter, no stop-draft method — same mechanics
 // as the post-dialog re-spawn, live-verified 2026-09-27). The run's OWN
 // prompt (the run's first user message) never triggers a move.
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Mirror, type MirrorMessage } from "../src/mirror.ts";
 import type { TgBlock } from "../src/rich-blocks.ts";
+import type { OutFile } from "../src/files.ts";
 import { makeMirrorDeps, tick } from "./mirror-helpers.ts";
 
 type H = ReturnType<typeof makeMirrorDeps>;
+
+const tmpDir = mkdtempSync(join(tmpdir(), "pi-tg-mqueued-"));
+const file = (name: string, size = 16): OutFile => {
+  const p = join(tmpDir, name);
+  writeFileSync(p, Buffer.alloc(size, 0x61));
+  return { path: p, filename: name, size };
+};
+after(() => {
+  try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* already gone */ }
+});
 
 const draftCalls = (h: H) =>
   h.out.calls.filter((c): c is (typeof h.out.calls)[number] & { kind: "sendDraft" } => c.kind === "sendDraft");
@@ -300,6 +314,107 @@ test("re-arm WAITS for the previous segment's final messages — its draft must 
   const lastRich = all.map((c) => c.kind).lastIndexOf("sendRich");
   const lastDraft = all.map((c) => c.kind).lastIndexOf("sendDraft");
   assert.ok(lastDraft > lastRich, "the continuation's draft lands AFTER segment 1's final messages (bottom of the chat)");
+});
+
+// ── Mid-steer FILE flushing: staged files flush SILENTLY behind the queued
+// segment onto finalizeChain while the steered turn keeps working — a slow
+// upload never holds back the fast steered answer, and the answer never
+// lands ahead of the in-flight upload.
+
+test("slow mid-steer upload vs fast steered turn: strict order Segment 1 → silent upload (reply→segment) → steered m1 → steered m2", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = await seededRun(h);
+  m.stageFile(file("slow.bin", 1024), "/proj/slow.bin");
+  // gate the upload — it stays in flight across the whole steered turn
+  let releaseUpload!: () => void;
+  const uploadGate = new Promise<void>((r) => { releaseUpload = r; });
+  let uploadOpts: { disableNotification?: boolean; replyToId?: number } | undefined;
+  const realSendFileBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId, batch, opts) => {
+    uploadOpts = opts;
+    await uploadGate;
+    return realSendFileBatch(chatId, batch, opts);
+  };
+
+  m.onAssistantStart(userMsg("what time is it?")); // fires void moveDraftToBottom()
+  await tick();
+
+  // drive the steered turn to completion WHILE the upload is still gated
+  m.onAssistantStart(textMsg(""));
+  m.onAssistantUpdate(textMsg("It is 3:00 PM."));
+  const endP = m.onAssistantEnd(textMsg("It is 3:00 PM.", { stopReason: "stop" }));
+  await tick();
+  await tick();
+
+  const rich = h.out.calls.filter((c) => c.kind === "sendRich");
+  assert.equal(rich.length, 1, "only Segment 1 is out while the upload is gated — no steered m1/m2 yet");
+  assert.ok((rich[0]!.text ?? "").includes("⚡️ Processing queued message…"), "Segment 1 landed");
+  assert.ok(uploadOpts !== undefined, "the silent upload is in flight (hook fired)");
+  assert.equal(uploadOpts?.disableNotification, true, "the mid-steer flush is silent");
+  assert.equal(uploadOpts?.replyToId, rich[0]!.messageId, "the upload replies to Segment 1");
+  assert.equal(m.isFinalizing(), true, "the flush chain holds finalizingCount — post-steer spinner drafts are held");
+
+  releaseUpload();
+  await endP;
+  await tick();
+
+  // strict chat order: Segment 1 → Upload 1 → steered m1 → steered m2
+  const kinds = h.out.calls.map((c) => c.kind);
+  const iSeg = kinds.indexOf("sendRich");
+  const iUp = kinds.indexOf("sendFileBatch");
+  const richIdx = kinds.reduce<number[]>((acc, k, i) => (k === "sendRich" ? [...acc, i] : acc), []);
+  assert.ok(iSeg >= 0 && iUp > iSeg, `Segment 1 lands before the upload: ${JSON.stringify(kinds)}`);
+  assert.equal(richIdx.length, 3, "Segment 1 + steered m1 + steered m2");
+  assert.ok(richIdx[1]! > iUp, "steered m1 lands AFTER the upload resolved");
+  assert.ok(richIdx[2]! > richIdx[1]!, "steered m2 lands after m1");
+  assert.ok((richAt(h, 1)?.text ?? "").includes("Completed"), "steered m1 is the work log");
+  assert.ok((richAt(h, 2)?.text ?? "").includes("It is 3:00 PM."), "steered m2 is the answer");
+  assert.ok(!richAt(h, 2)?.opts?.disableNotification, "the steered answer notifies (no files left in snap)");
+});
+
+const richAt = (h: H, i: number) => h.out.calls.filter((c) => c.kind === "sendRich")[i];
+
+test("long steered turn outliving the mid-steer upload: the held spinner spawns BELOW Upload 1 carrying the post-steer content", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = await seededRun(h);
+  m.stageFile(file("slow.bin", 1024), "/proj/slow.bin");
+  let releaseUpload!: () => void;
+  const uploadGate = new Promise<void>((r) => { releaseUpload = r; });
+  const realSendFileBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId, batch, opts) => {
+    await uploadGate;
+    return realSendFileBatch(chatId, batch, opts);
+  };
+
+  m.onAssistantStart(userMsg("keep working")); // move starts — segment + gated upload
+  await tick();
+  m.onAssistantStart(textMsg(""));
+  m.onAssistantUpdate(textMsg("thinking hard"));
+  await tick();
+  assert.equal(draftCalls(h).filter((d) => (d.text ?? "").includes("thinking hard")).length, 0, "the post-steer spinner is HELD while finalizingCount > 0");
+
+  releaseUpload(); // the upload resolves while the steered turn is still in phase "work"
+  await tick();
+  await tick();
+
+  const drafts = draftCalls(h);
+  const last = drafts.at(-1);
+  assert.ok(last !== undefined, "the held spinner spawns once the flush chain drains");
+  assert.ok((last!.text ?? "").includes("thinking hard"), "the fresh draft carries the post-steer content — below Upload 1");
+  const kinds = h.out.calls.map((c) => c.kind);
+  assert.ok(kinds.lastIndexOf("sendFileBatch") < kinds.lastIndexOf("sendDraft"), "the draft sits BELOW the upload");
+});
+
+test("no-file steer regression: fast path untouched — isFinalizing stays false, segment + spinner as before", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = await seededRun(h);
+  m.onAssistantStart(userMsg("queued"));
+  await tick();
+  assert.equal(m.isFinalizing(), false, "the fast path never touches finalizingCount");
+  const seg = h.out.calls.filter((c) => c.kind === "sendRich");
+  assert.equal(seg.length, 1, "the segment lands immediately (no chain wait)");
+  assert.ok(draftCalls(h).length > 0, "the spinner re-spawns immediately");
+  assert.equal(h.out.sendFileBatchAttempts, 0, "no file activity at all");
 });
 
 test("re-arm is SKIPPED when the stream already ended (agent_settled arrived while finalized) — no stray spinner draft; the next run still works", async () => {
