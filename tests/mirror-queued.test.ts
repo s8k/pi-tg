@@ -405,6 +405,57 @@ test("long steered turn outliving the mid-steer upload: the held spinner spawns 
   assert.ok(kinds.lastIndexOf("sendFileBatch") < kinds.lastIndexOf("sendDraft"), "the draft sits BELOW the upload");
 });
 
+test("mid-steer flush while Run 1's finalize chain is in flight: Run 2's pre-steer log/tail rides the segment — never wiped", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  // Run 1: staged file, clean end → m3 gated — the finalize chain stays BUSY
+  m.onAgentStart();
+  await tick();
+  m.onAssistantStart(userMsg("initial"));
+  m.onAssistantUpdate(textMsg("working on it"));
+  m.stageFile(file("r1.bin", 1024), "/proj/r1.bin");
+  let releaseUpload!: () => void;
+  const uploadGate = new Promise<void>((r) => { releaseUpload = r; });
+  const realSendFileBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId, batch, opts) => {
+    await uploadGate;
+    return realSendFileBatch(chatId, batch, opts);
+  };
+  const end1 = m.onAssistantEnd(textMsg("done", { stopReason: "stop" }));
+  await tick();
+  await tick();
+  assert.equal(m.isFinalizing(), true, "Run 1's m3 is gated — finalizingCount > 0");
+
+  // Run 2 starts (TUI prompt / follow-up), accumulates content + its own file…
+  m.onAgentStart();
+  await tick();
+  m.onAssistantStart(userMsg("run two"));
+  m.onAssistantStart(textMsg(""));
+  m.onAssistantUpdate(textMsg("run two working"));
+  m.stageFile(file("r2.bin", 2048), "/proj/r2.bin");
+
+  // …then a steer arrives WHILE the chain is busy — Run 2 has NO live draft
+  // (held by finalizingCount), so the old code would wipe its log/tail and
+  // flush the file with no segment.
+  m.onAssistantStart(userMsg("keep going")); // fires void moveDraftToBottom()
+  await tick();
+
+  releaseUpload();
+  await end1;
+  await tick();
+  await tick();
+
+  const rich = h.out.calls.filter((c) => c.kind === "sendRich");
+  const flush = rich.find((c) => (c.text ?? "").includes("run two working"));
+  assert.ok(flush, "Run 2's pre-steer content is segmented — not silently lost");
+  assert.ok((flush!.text ?? "").includes("⚡️ Processing queued message…"), "the segment carries the queued marker");
+  assert.equal(flush!.opts?.disableNotification, true, "the segment is silent");
+  const fileCall = h.out.calls.find((c) => c.kind === "sendFileBatch" && c.files?.[0]?.filename === "r2.bin");
+  assert.ok(fileCall, "Run 2's staged file still flushes");
+  assert.equal(fileCall!.opts?.replyToId, flush!.messageId, "the flush replies to the pre-steer segment");
+  assert.equal(fileCall!.opts?.disableNotification, true, "the mid-steer flush is silent");
+});
+
 test("no-file steer regression: fast path untouched — isFinalizing stays false, segment + spinner as before", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
   const m = await seededRun(h);
