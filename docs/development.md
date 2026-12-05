@@ -49,7 +49,22 @@ node --test tests/router.test.ts   # single test file
     `m1` (silent work log) → `m2` (rich final answer, chunked at block
     boundaries with `(continued)` markers and rich → HTML → plain fallback) →
     `m3` (staged file attachments). Across `m2`, `m3`, and any exclusion
-    warnings, exactly one message carries a notification ping.
+    warnings, exactly one message carries a notification ping. `m3` always
+    replies (`reply_parameters`, `allow_sending_without_reply: true`) to `m2`'s
+    LAST chunk (fallback `m1`), so the upload threads under the answer.
+  - While `m3` uploads, an ephemeral **upload progress draft** (`📤 Sending …`)
+    streams on its own cadence: a 2-line card for a single file
+    (`📤 Sending <file>` / `[ ￭￭￭￭･･･････ ] 1.2 / 5.5 MB`), a 3-line card for
+    multi-file batches (`📤 Sending N of M files` + `Current: <file> (<size>)`).
+    Progress ticks are throttled by `streamEditMs` (latest state wins), a
+    `draftHeartbeatMs` keepalive keeps slow uploads inside Telegram's ~30 s
+    draft expiry, and a final-byte ghost guard plus the `deliverFiles` teardown
+    guarantee no trailing draft after the upload commits. Mid-steer staged
+    files flush SILENTLY onto `finalizeChain` behind the queued segment
+    (replying to it) instead of waiting for the turn's finalize.
+  - Prompts arriving while `m3` is in flight dispatch IMMEDIATELY (`now` — pi
+    queues them internally); the `⚡️ Message queued` ack re-raises the live
+    upload draft (`onQueuedAckSent` → `Mirror.reRaiseUploadDraft`).
 - **Attachments & coalescing:**
   - *Inbound:* `route()` extracts `photo → animation → document → video → audio → voice`
     into `mediaPrompt` (captions stay literal with `expandPromptTemplates: false`
@@ -70,7 +85,8 @@ node --test tests/router.test.ts   # single test file
     `10` files / `30 MB` (`> 30 MB` sent alone, up to `maxFileBytes`), streamed
     from disk via `ReadableStream.from` + `duplex: "half"` with per-file
     `FileAccessError` exclusion and a 4 s `upload_document` chat-action
-    heartbeat.
+    heartbeat. Each batch streams with per-attempt byte progress feeding the
+    📤 upload progress draft, and always replies to `m2` (fallback `m1`).
 - **Dialog mirroring internals:**
   - `installUiProxy` patches `ctx.ui.select`, `ctx.ui.confirm`, `ctx.ui.input`,
     and `ctx.ui.editor` in place on the runner's shared UI context on every
@@ -95,9 +111,9 @@ rule mechanically.
 | Module | Responsibility |
 |---|---|
 | `src/config.ts` | atomic config load/save (`tmp` + `rename`, token base64-encoded at rest), env token override, sanitize (`maxFileBytes`, id caps) |
-| `src/files.ts` | temp dir creation (`ensureTempDir`), magic-byte image sniff (`sniffImageMime`, `sniffRasterImageMime`), inbound persistence (`saveInboundPhoto`, `saveInboundAttachment` mode `0600`), `sanitizeInboundFilename`, `TG_MAX_DOWNLOAD_BYTES` (20 MB), stat-only staging (`stageLocalFile`), MIME map (`mimeFor`), batch packing (`preflightAndGroupFiles` — ≤ 10 files / ≤ 30 MB) |
+| `src/files.ts` | temp dir creation (`ensureTempDir`), magic-byte image sniff (`sniffImageMime`, `sniffRasterImageMime`), inbound persistence (`saveInboundPhoto`, `saveInboundAttachment` mode `0600`), `sanitizeInboundFilename`, `TG_MAX_DOWNLOAD_BYTES` (20 MB), stat-only staging (`stageLocalFile`), MIME map (`mimeFor`), batch packing (`preflightAndGroupFiles` — ≤ 10 files / ≤ 30 MB), upload progress formatting (`formatUploadProgressParts` — 10-slot bar + shared unit) |
 | `src/inbound-media.ts` | per-chat 1.5 s rolling coalescer (`InboundMediaCollector`) merging albums, overflow groups, and trailing solo items into one batch; standalone singles flush at 0 ms (pure, injected timers) |
-| `src/telegram-client.ts` | Bot API calls, 429 retry, poller loop + offset management, RFC 5987 streamed multipart uploads (`ReadableStream.from` + `duplex: "half"`) with `FileAccessError`, `sendChatAction` |
+| `src/telegram-client.ts` | Bot API calls, 429 retry, poller loop + offset management, RFC 5987 streamed multipart uploads (`ReadableStream.from` + `duplex: "half"`) with `FileAccessError` and per-attempt byte progress (`UploadProgressEvent`), `reply_parameters` on sends, `sendChatAction` |
 | `src/rich-blocks.ts` | blocks tier: `TgBlock`/`TgRichText` types, cost model, `inlineToRichText`, `mdToBlocks`, `tailBlocks`/`chunkBlocks` @32k, `blocksToPlainText` (pure) |
 | `src/md4x-mapper.ts` | `md4x` AST → `TgBlock`/`TgRichText` converter (pure) |
 | `src/markdown.ts` | `richUnits` block skeleton, `chunkText` plain-rung chunking, work-log helpers (`toolArgsJson` / `extractWhy`) |
@@ -111,8 +127,8 @@ rule mechanically.
 | `src/git.ts` | current `cwd` git branch probe for `/status` (bounded timeout) |
 | `src/router.ts` | update → typed action (pure); inbound media extraction (`photo → animation → document → video → audio → voice`) |
 | `src/command-args.ts` | `/tg internal …` encode/parse (pure) |
-| `src/session-bridge.ts` | all phone-command logic behind `TelegramPi`; event-driven prompt queue (`isFinalizing`/`whenFinalized`), `/stop` queue clearing, `dispose()` lifecycle |
-| `src/mirror.ts` | Pi events → one blocks draft per turn + `m1 → m2 → m3` finalization, immutable run snapshot, 1-ping notification accounting, upload heartbeat |
+| `src/session-bridge.ts` | all phone-command logic behind `TelegramPi`; immediate prompt dispatch during `m3` (`isFinalizing` polled only for the queued ack + `onQueuedAckSent` re-raise), preflight-gap prompt queue, `/stop` queue clearing, `dispose()` lifecycle |
+| `src/mirror.ts` | Pi events → one blocks draft per turn + `m1 → m2 → m3` finalization, immutable run snapshot, 1-ping notification accounting, upload heartbeat + 📤 progress draft (`reRaiseUploadDraft`), mid-steer file flushing on `finalizeChain` |
 | `src/onboarding.ts` | QR rendering, token validation, pairing selector title, pairing texts (pure) |
 | `src/state.ts` | per-instance state: offset, sent ids, list caches |
 | `src/wiring.ts` | `makeOut` / `makeTelegramPi` adapters and `installUiProxy` (structural Pi mirrors) |

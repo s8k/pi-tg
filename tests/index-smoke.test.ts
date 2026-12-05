@@ -1888,7 +1888,7 @@ test("smoke: /stop while busy with a pending media batch — the batch is droppe
     "no early-clear reply — the stop reached the bridge instead");
 });
 
-test("smoke: /stop while idle with BOTH a pending batch and queued prompts — the queue is cleared by the bridge (Review Focus #1)", async (t) => {
+test("smoke: /stop while idle with BOTH a pending batch and a dispatched-during-m3 prompt — the preflight is aborted and the batch never fires (Review Focus #1)", async (t) => {
   const realFetch = globalThis.fetch;
   const cfgPath = join(agentDir, "pi-tg.json");
   const before = readFileSync(cfgPath, "utf-8");
@@ -1939,13 +1939,16 @@ test("smoke: /stop while idle with BOTH a pending batch and queued prompts — t
   handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "The answer." }], stopReason: "stop" } });
   await waitFor(() => calls.some((c) => c.method === "sendDocument"), "m3 sendDocument on the wire (held)");
 
-  // a Telegram prompt arrives while m3 is STILL in flight — it must queue
+  // a Telegram prompt arrives while m3 is STILL in flight — it dispatches
+  // IMMEDIATELY with "now" (immediate-dispatch design) and opens the
+  // preflight gap
   wire.resolveLongPoll([
     {
       update_id: 2,
       message: { message_id: 2, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hello again" },
     },
   ]);
+  await waitFor(() => sentMessages.includes("hello again"), "the prompt dispatches immediately during m3");
   await waitFor(
     () => calls.some((c) => c.method === "sendMessage" && String((c.body as { text?: string }).text ?? "").includes("⚡️ Message queued")),
     "the queued ack goes out",
@@ -1967,7 +1970,9 @@ test("smoke: /stop while idle with BOTH a pending batch and queued prompts — t
   ]);
   await sleep(200); // inside the window
 
-  // /stop arrives — the batch is cleared AND the queue is cleared by the bridge —
+  // /stop arrives — the bridge HAS work ("hello again" is in preflight), so
+  // the stop forwards to the bridge: the preflight is aborted, and the batch
+  // was already cleared by index.ts —
   // wait for the poller to re-enter (batch 4 hangs) before resolving the /stop update
   await waitFor(() => wire.getUpdatesCount() >= 4, "the poller re-entered after the album item");
   wire.resolveLongPoll([
@@ -1977,16 +1982,16 @@ test("smoke: /stop while idle with BOTH a pending batch and queued prompts — t
     },
   ]);
   await waitFor(
-    () => calls.some((c) => c.method === "sendMessage" && (c.body as { text?: string }).text === "⏹️ Cleared queued message(s)."),
-    "the /stop reply lands",
+    () => calls.some((c) => c.method === "sendMessage" && (c.body as { text?: string }).text === "⏹️ Stopping…"),
+    "the bridge stop reply lands (preflight aborted)",
     5000,
   );
-  // let m3 finish — the cleared queue must NOT dispatch. Wait past the
+  // let m3 finish — the cleared batch must NOT dispatch. Wait past the
   // coalescing window — the cleared batch's timer is cancelled, so the
   // batch must NEVER fire (not just "not yet fired").
   releaseSendDocument();
   await sleep(1700);
-  assert.equal(sentMessages.filter((m) => m === "hello again").length, 0, "the queued prompt was cleared by /stop — nothing dispatches after m3");
+  assert.equal(sentMessages.filter((m) => m === "hello again").length, 1, "the prompt dispatched during m3 (immediate design)");
   assert.equal(calls.filter((c) => c.method === "getFile").length, 0, "the cleared batch was never downloaded");
 });
 
@@ -2124,7 +2129,7 @@ test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped 
   }, "m3's message_id persisted");
 });
 
-test("smoke: a Telegram prompt sent while m3 is in flight queues, then dispatches + spawns the new run's draft", async (t) => {
+test("smoke: a Telegram prompt sent while m3 is in flight dispatches IMMEDIATELY — ack + upload-draft re-raise; its output lands only after m3", async (t) => {
   const realFetch = globalThis.fetch;
   const cfgPath = join(agentDir, "pi-tg.json");
   const before = readFileSync(cfgPath, "utf-8");
@@ -2163,43 +2168,71 @@ test("smoke: a Telegram prompt sent while m3 is in flight queues, then dispatche
     calls.some((c) => c.method === "sendChatAction" && String(c.body.action ?? "") === "upload_document"),
     "m3 fired sendChatAction(upload_document) at t=0",
   );
-  // baseline: the completed-state draft send (step 1) has landed; m3 is held.
-  const draftsAtPrompt = calls.filter((c) => c.method === "sendRichMessageDraft").length;
+  // the upload progress draft (📤 Sending shot.png) is LIVE on the wire while
+  // m3's sendDocument is held
+  await waitFor(
+    () => calls.some((c) => c.method === "sendRichMessageDraft" && (c.markdown ?? "").includes("📤 Sending shot.png")),
+    "the 📤 upload progress draft on the wire",
+  );
   const sentBefore = [...sentMessages];
 
-  // a Telegram prompt arrives while m3 is STILL in flight — it must queue, not dispatch
+  // a Telegram prompt arrives while m3 is STILL in flight — it dispatches
+  // IMMEDIATELY with "now" (immediate-dispatch design), acked with ⚡️ Message queued
   wire.resolveLongPoll([
     {
       update_id: 2,
       message: { message_id: 2, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "hello again" },
     },
   ]);
+  await waitFor(() => sentMessages.includes("hello again"), "prompt 2 dispatches immediately — during m3");
+  assert.equal(sentMessages.filter((m) => m === "hello again").length, 1);
   await waitFor(
     () => calls.some((c) => c.method === "sendMessage" && String(c.body.text ?? "").includes("⚡️ Message queued")),
     "the queued ack goes out",
   );
-  assert.deepEqual(sentMessages, sentBefore, "the prompt is NOT dispatched while m3 is in flight");
-  assert.equal(
-    calls.filter((c) => c.method === "sendRichMessageDraft").length,
-    draftsAtPrompt,
-    "no new draft spawns while m3 is in flight",
+
+  // the ack (a plain send) dismissed the ephemeral 📤 draft — onQueuedAckSent
+  // re-raises it BELOW the ack
+  await waitFor(
+    () => {
+      const ackCall = calls.find((c) => c.method === "sendMessage" && String(c.body.text ?? "").includes("⚡️ Message queued"));
+      return (
+        ackCall !== undefined &&
+        calls.some(
+          (c) => c.method === "sendRichMessageDraft" && (c.markdown ?? "").includes("📤 Sending shot.png") && calls.indexOf(c) > calls.indexOf(ackCall),
+        )
+      );
+    },
+    "the 📤 upload draft re-raised below the ack",
   );
 
-  // m3 finishes → the drain dispatches the queued prompt ("now") and the new
-  // run's draft spawns — strictly after finalize completed
-  releaseSendDocument();
-  // The dispatch must happen when the finalize resolves (ms). Without the
-  // isFinalizing/whenFinalized wiring, the prompt dispatches immediately below
-  // (before m3 finishes) — the assertion above ('the prompt is NOT dispatched
-  // while m3 is in flight') fails, which is what actually guards the wiring;
-  // this 1 s window then also rejects a dispatch that only escapes via the
-  // 2 s pre-agent_start fallback.
-  await waitFor(() => sentMessages.includes("hello again"), "the queued prompt dispatches after m3", 1000);
-  await waitFor(
-    () => calls.filter((c) => c.method === "sendRichMessageDraft").length > draftsAtPrompt,
-    "a new run's draft spawns after dispatch",
-    1000,
+  // prompt 2's RUN outputs while m3 is STILL held — its finalize chains
+  // behind m3 on finalizeChain: nothing of run 2 lands before m3 resolves
+  handlers.get("agent_start")!();
+  handlers.get("message_start")!({ message: { role: "assistant", content: [] } });
+  handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "Run 2 answer." }], stopReason: "stop" } });
+  await sleep(400);
+  assert.ok(
+    !calls.some((c) => c.method === "sendRichMessage" && c.markdown.includes("Run 2 answer.")),
+    "run 2's output chains behind m3 — not sent while m3 is in flight",
   );
+
+  releaseSendDocument();
+  await waitFor(
+    () => calls.some((c) => c.method === "sendRichMessage" && c.markdown.includes("Run 2 answer.")),
+    "run 2's output lands after m3 resolved",
+  );
+
+  // run 1's m3 carries reply_parameters → run 1's m2 (the answer) — a
+  // multipart FIELD inside the streamed body
+  const m3 = calls.find((c) => c.method === "sendDocument")!;
+  const m2 = calls.find((c) => c.method === "sendRichMessage" && c.markdown.includes("The answer is 42."))!;
+  const streamed = Buffer.from(m3.bodyBytes ?? new Uint8Array()).toString("latin1");
+  const match = streamed.match(/name="reply_parameters"\r\n\r\n(\{.*?\})\r\n--/s);
+  assert.ok(match, `the m3 body carries a reply_parameters field (got: ${streamed.slice(0, 400)})`);
+  const rp = JSON.parse(match[1]!) as { message_id?: number; allow_sending_without_reply?: boolean };
+  assert.equal(rp.message_id, m2.id, "m3 replies to run 1's m2");
+  assert.equal(rp.allow_sending_without_reply, true, "a deleted anchor never fails the upload");
 });
 
 

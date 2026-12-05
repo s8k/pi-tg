@@ -1,8 +1,10 @@
-// The bridge-side event-driven prompt queue (T5 of the outbound-streaming plan).
-// A prompt arriving while the previous run's finalize is in flight is queued —
-// not dispatched into a broken run: B dispatches with "now" once finalize
-// resolves, C/D hold until agent_start and steer in order, and a concurrent
-// TUI run steers into the new run without waiting for m3. /stop clears the
+// The bridge-side event-driven prompt queue (T5) + immediate dispatch during
+// m3 (unified-upload design, Task 4). A prompt arriving while the previous
+// run's finalize (m1→m2→m3) is in flight dispatches IMMEDIATELY with "now"
+// (pi queues it internally) — acked with ⚡️ Message queued and followed by
+// onQueuedAckSent (the mirror re-raises the upload progress draft the plain
+// send dismissed). Only the startingRun preflight gap / an active queue hold
+// prompts back: C/D steer in order once agent_start fires. /stop clears the
 // queue; dispose() cancels pending drains.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -20,9 +22,11 @@ interface QueueSetup {
   deps: BridgeDeps;
   /** onPromptAccepted call count */
   accepted: () => number;
+  /** onQueuedAckSent call count (the upload-draft re-raise hook) */
+  ackCount: () => number;
   /** Simulate the mirror's finalize being in flight (m3 uploading) */
   startFinalize(): void;
-  /** Let the finalize complete (isFinalizing → false AND whenFinalized resolves) */
+  /** Let the finalize complete (isFinalizing → false) */
   releaseFinalize(): void;
 }
 
@@ -32,16 +36,16 @@ function setup(busy = false): QueueSetup {
   const deps = makeDeps(pi.build(), out);
   let accepted = 0;
   deps.onPromptAccepted = () => { accepted++; };
+  let acks = 0;
+  deps.onQueuedAckSent = () => { acks++; };
   let finalizing = false;
-  let resolveGate: () => void;
-  const gate = new Promise<void>((res) => { resolveGate = res; });
   deps.isFinalizing = () => finalizing;
-  deps.whenFinalized = () => gate;
   return {
     pi, out, deps,
     accepted: () => accepted,
+    ackCount: () => acks,
     startFinalize: () => { finalizing = true; },
-    releaseFinalize: () => { finalizing = false; resolveGate(); },
+    releaseFinalize: () => { finalizing = false; },
   };
 }
 
@@ -49,13 +53,12 @@ function queuedCount(bridge: SessionBridge): number {
   return (bridge as unknown as { pendingPrompts: unknown[] }).pendingPrompts?.length ?? 0;
 }
 
-test("B while finalizing: queued synchronously (before the ack await), no onPromptAccepted, awaits whenFinalized", async () => {
+test("prompt B during m3 (idle + isFinalizing): dispatches \"now\" IMMEDIATELY; ack + onQueuedAckSent fire only after the ack send resolves", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
   s.startFinalize();
-  // Hold the queued-ack open — the push must happen synchronously, BEFORE
-  // the ack send resolves. Reversing the push and the ack await would
-  // leave queuedCount === 0 here and fail the test.
+  // Hold the queued-ack open — onQueuedAckSent must fire only AFTER the ack
+  // send resolves (the re-raise would land above the ack otherwise).
   let releaseAck!: () => void;
   const ackGate = new Promise<void>((r) => { releaseAck = r; });
   const originalSend = s.out.send;
@@ -65,63 +68,54 @@ test("B while finalizing: queued synchronously (before the ack await), no onProm
     return p;
   };
   const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
-  assert.equal(s.pi.sentPrompts.length, 0, "B is not dispatched while finalizing");
-  assert.equal(queuedCount(bridge), 1, "B is pushed synchronously — before the ack send resolves");
-  assert.equal(s.accepted(), 0, "no onPromptAccepted while finalizing");
+  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches immediately — no waiting for the finalize");
+  assert.equal(s.pi.sentPrompts[0]!.text, "B");
+  assert.equal(s.pi.sentPrompts[0]!.deliverAs, "now");
+  assert.equal(s.accepted(), 1, "onPromptAccepted fires at dispatch time");
+  assert.equal(queuedCount(bridge), 0, "nothing is queued");
+  await tick();
+  assert.equal(s.ackCount(), 0, "onQueuedAckSent waits for the ack send to resolve");
   releaseAck();
   await dispatchP;
   assert.equal(lastSend(s.out), "⚡️ Message queued", "the queued ack goes out");
-  s.releaseFinalize();
-  await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches after finalize resolves");
-  assert.equal(s.pi.sentPrompts[0]!.deliverAs, "now", "B dispatches as \"now\"");
-  assert.equal(s.accepted(), 1, "onPromptAccepted fires exactly once (at dispatch time)");
+  assert.equal(s.ackCount(), 1, "onQueuedAckSent fired once after the ack send");
+  assert.equal(s.deps.isFinalizing?.(), true, "m3 is STILL in flight — B runs regardless");
 });
 
-test("burst B, C, D while finalizing: B steers nothing, dispatches now; C, D hold until agent_start, then steer in exact order", async () => {
+test("idle prompt without a finalize: dispatches \"now\" immediately — NO ack send, NO onQueuedAckSent", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  assert.equal(s.pi.sentPrompts.length, 1);
+  assert.equal(s.pi.sentPrompts[0]!.deliverAs, "now");
+  assert.equal(s.accepted(), 1);
+  assert.ok(!s.out.calls.some((c) => c.kind === "send"), "no queued ack for a plain idle dispatch");
+  assert.equal(s.ackCount(), 0, "no re-raise without a queued ack");
+});
+
+test("Review Focus #5 — rapid B, C, D burst while idle + finalizing: B dispatches \"now\" at once; C, D hold (zero duplicate \"now\"); agent_start during m3 steers both in order; 3 acks", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
   s.startFinalize();
-  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
-  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
-  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "D" });
-  assert.equal(s.pi.sentPrompts.length, 0, "nothing dispatched while finalizing");
-  assert.equal(queuedCount(bridge), 3);
-  assert.equal(s.accepted(), 0);
-  s.releaseFinalize();
-  await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches as \"now\" after finalize resolves");
+  const dispatchB = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  assert.equal(s.pi.sentPrompts.length, 1, "B dispatches immediately");
   assert.equal(s.pi.sentPrompts[0]!.text, "B");
-  assert.equal(s.pi.sentPrompts[0]!.deliverAs, "now");
-  assert.equal(s.accepted(), 1, "onPromptAccepted fires once (B)");
-  assert.equal(s.pi.sentPrompts.length, 1, "C and D hold until the run starts");
-  // the run actually starts (TUI/pi) — C and D steer in order
+  assert.equal(queuedCount(bridge), 0);
+  const dispatchC = bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
+  const dispatchD = bridge.dispatch({ kind: "prompt", chatId: 7, text: "D" });
+  await dispatchC;
+  await dispatchD;
+  assert.equal(s.pi.sentPrompts.length, 1, "C and D hold in pendingPrompts — zero duplicate \"now\" calls");
+  assert.equal(queuedCount(bridge), 2);
+  // the run actually starts (TUI/pi) WHILE m3 is still in flight
   s.pi.opts.busy = true;
   bridge.onAgentStart();
   await tick(); await tick(); await tick();
   assert.deepEqual(s.pi.sentPrompts.map((p) => p.text), ["B", "C", "D"], "exact order");
   assert.deepEqual(s.pi.sentPrompts.map((p) => p.deliverAs), ["now", "steer", "steer"]);
-});
-
-test("concurrent TUI run during m3: queued B steers into the new run immediately — never waits for m3 or Run 2's settlement", async () => {
-  const s = setup();
-  const bridge = new SessionBridge(s.deps);
-  s.startFinalize();
-  const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
-  await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 0);
-  // TUI starts Run 2 mid-m3: pi goes busy and agent_start fires — while m3 is
-  // (still) in flight.
-  s.pi.opts.busy = true;
-  bridge.onAgentStart();
-  await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 1, "B steers into Run 2 immediately");
-  assert.equal(s.pi.sentPrompts[0]!.deliverAs, "steer");
-  assert.equal(s.pi.sentPrompts[0]!.text, "B");
-  await dispatchP;
-  // m3 is STILL in flight — the gate was never released — and B is queued
-  // nowhere: it is already dispatched.
-  assert.equal(s.deps.isFinalizing?.(), true, "m3 is still finalizing");
+  assert.equal(s.ackCount(), 3, "one onQueuedAckSent per ⚡️ Message queued (B, C, D)");
+  assert.equal(s.deps.isFinalizing?.(), true, "m3 still in flight while C and D steer in");
+  await dispatchB;
 });
 
 test("pre-agent_start gap: E queued behind a starting B; agent_start steers E instead of a duplicate now", async () => {
@@ -153,20 +147,24 @@ test("queued mediaBatchPrompt (photo item): images survive the queue (expandProm
     assert.equal(item.mediaKind, "photo");
     return { path: "/tmp/pi-tg-x/photo-7-10.jpg", isImage: true, mimeType: "image/jpeg", base64: "QUJD" };
   };
-  s.startFinalize();
+  // A dispatches immediately and opens the startingRun preflight gap — the
+  // media batch queues behind it and dispatches "now" once the gap releases.
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "A" });
+  await tick(); await tick();
+  assert.equal(s.pi.sentPrompts.length, 1);
   await bridge.dispatch({
     kind: "mediaBatchPrompt",
     chatId: 7,
     items: [{ messageId: 10, fileId: "f", mediaKind: "photo" }],
     caption: "hi",
   });
-  assert.equal(s.pi.sentPrompts.length, 0);
-  s.releaseFinalize();
+  assert.equal(s.pi.sentPrompts.length, 1, "the media batch holds behind A's run-start gap");
+  bridge.onAgentSettled(); // A's preflight failed — the gap releases; the drain dispatches the batch
   await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 1);
-  assert.equal(s.pi.sentPrompts[0]!.deliverAs, "now");
-  assert.deepEqual(s.pi.sentPrompts[0]!.images, [{ type: "image", data: "QUJD", mimeType: "image/jpeg" }]);
-  assert.equal(s.pi.sentPrompts[0]!.expandPromptTemplates, false);
+  assert.equal(s.pi.sentPrompts.length, 2);
+  assert.equal(s.pi.sentPrompts[1]!.deliverAs, "now");
+  assert.deepEqual(s.pi.sentPrompts[1]!.images, [{ type: "image", data: "QUJD", mimeType: "image/jpeg" }]);
+  assert.equal(s.pi.sentPrompts[1]!.expandPromptTemplates, false);
 });
 
 test("failed downloadAttachment aborts before the queue gate — no queued push, no spinner", async () => {
@@ -186,43 +184,61 @@ test("failed downloadAttachment aborts before the queue gate — no queued push,
   assert.match(lastSend(s.out), /⚠️ photo.jpg: boom/);
 });
 
-test("/stop while idle with queued prompts clears the queue and replies", async () => {
+test("/stop while idle with queued prompts clears the queue and replies (+ re-raises the upload draft)", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
-  s.startFinalize();
+  // B dispatches immediately and opens the preflight gap; C queues behind it.
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
-  assert.equal(queuedCount(bridge), 2);
+  assert.equal(queuedCount(bridge), 1);
+  // The gap releases (B's preflight failed) — the drain would resume on a
+  // microtask; the /stop's synchronous state check runs FIRST (no await in
+  // between) and finds: idle, no startingRun, queued prompts.
+  bridge.onAgentSettled();
+  const acksBefore = s.ackCount(); // C's queued ack already fired one
   await bridge.dispatch({ kind: "stop", chatId: 7 });
   assert.equal(lastSend(s.out), "⏹️ Cleared queued message(s).");
   assert.equal(queuedCount(bridge), 0, "the queue is cleared");
-  // nothing dispatches even after the finalize resolves
-  s.releaseFinalize();
+  assert.equal(s.ackCount(), acksBefore + 1, "onQueuedAckSent fires for the /stop reply — the upload draft re-appears");
   await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 0, "no dispatch after the queue is cleared");
+  assert.equal(s.pi.sentPrompts.length, 1, "C never dispatches — the queue was cleared");
+});
+
+test("/stop while idle + finalizing (no prompt dispatched yet): \"Nothing to stop\" + onQueuedAckSent re-raises the upload draft", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  s.startFinalize(); // m3 in flight, no prompts yet
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(lastSend(s.out), "Nothing to stop — session is idle.");
+  assert.equal(s.ackCount(), 1, "the plain reply dismissed the upload draft — re-raise it");
+  assert.equal(s.pi.sentPrompts.length, 0);
 });
 
 test("dispose() cancels a pending drain and dispatches nothing", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
-  s.startFinalize();
-  const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  // B dispatches immediately (gap open); C queues behind the gap.
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
   await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 0);
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
+  assert.equal(queuedCount(bridge), 1);
   bridge.dispose();
-  await dispatchP;
-  s.releaseFinalize();
+  bridge.onAgentSettled(); // the drain was kicked but is disposed — nothing happens
   await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 0, "nothing dispatches after dispose");
+  assert.equal(s.pi.sentPrompts.length, 1, "nothing dispatches after dispose");
   assert.equal(queuedCount(bridge), 0);
 });
 
-test("sync onAgentStart inside sendPrompt: the drain does not stall — the next queued prompt steers immediately", async () => {
+test("sync onAgentStart inside the drain's sendPrompt: no stall — the NEXT queued prompt steers immediately", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
-  s.startFinalize();
+  // B dispatches immediately (gap open); C and D queue behind the gap.
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "D" });
+  assert.equal(queuedCount(bridge), 2);
   // pi emits agent_start synchronously when the run starts — fire it
   // synchronously from sendPrompt, the way the real wiring would.
   const original = s.deps.pi.sendPrompt;
@@ -231,15 +247,16 @@ test("sync onAgentStart inside sendPrompt: the drain does not stall — the next
     bridge.onAgentStart();
     return original(text, deliverAs, images);
   };
-  s.releaseFinalize();
+  bridge.onAgentSettled(); // B's preflight failed — the drain resumes and dispatches C through the override
   await tick(); await tick(); await tick(); await tick();
   assert.equal(
     s.pi.sentPrompts.length,
-    2,
-    "B dispatched and C steered immediately — no stall until the run ends",
+    3,
+    "C dispatched (sync agent_start did not stall the drain) and D steered immediately",
   );
-  assert.deepEqual(s.pi.sentPrompts.map((p) => p.text), ["B", "C"]);
-  assert.deepEqual(s.pi.sentPrompts.map((p) => p.deliverAs), ["now", "steer"]);
+  assert.deepEqual(s.pi.sentPrompts.map((p) => p.text), ["B", "C", "D"]);
+  // C is the drain's fresh dispatch (B's run never started); D steers into C's run
+  assert.deepEqual(s.pi.sentPrompts.map((p) => p.deliverAs), ["now", "now", "steer"]);
 });
 
 test("onAgentSettled releases the run-start gap (a preflight failure before agent_start must not hold the queue)", async () => {
@@ -426,20 +443,21 @@ test("the 2 s fallback timer releases the run-start gap (no agent_start, no agen
 test("sync sendPrompt throw in the drain: the failure is reported and the remaining prompts keep draining", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
-  s.startFinalize();
+  // B dispatches immediately (gap open); C queues behind the gap.
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
   const original = s.deps.pi.sendPrompt;
   s.deps.pi.sendPrompt = (text, deliverAs, opts) => {
-    if (text === "B") throw new Error("stale context");
+    if (text === "C") throw new Error("stale context");
     return original(text, deliverAs, opts);
   };
-  s.releaseFinalize();
+  bridge.onAgentSettled(); // the drain resumes and C's dispatch throws
   await tick(); await tick(); await tick(); await tick();
   assert.deepEqual(
     s.pi.sentPrompts.map((p) => p.text),
-    ["C"],
-    "B failed synchronously — C dispatches instead",
+    ["B"],
+    "C failed synchronously in the drain",
   );
   const warning = s.out.calls.find((c) => c.kind === "send" && /stale context/.test(c.text ?? ""));
   assert.ok(warning, "the failure is reported to the chat");
@@ -449,19 +467,21 @@ test("sync sendPrompt throw in the drain: the failure is reported and the remain
 test("compaction in flight in the drain: queued prompts are rejected with the B6 notice", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
-  s.startFinalize();
+  // B dispatches immediately (gap open); C queues behind the gap.
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await tick(); await tick();
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
   // Simulate the direct /compact path marking compactState (a manual compaction
-  // in flight when the finalize resolves and the drain runs).
+  // in flight when the gap releases and the drain runs).
   (bridge as unknown as { compactState: unknown }).compactState = {
     chatId: 7,
     draftId: 42,
     stopRequested: false,
     controller: new AbortController(),
   };
-  s.releaseFinalize();
+  bridge.onAgentSettled();
   await tick(); await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 0, "no dispatch into the active manual compaction");
+  assert.equal(s.pi.sentPrompts.length, 1, "no dispatch into the active manual compaction — C never runs");
   assert.equal(queuedCount(bridge), 0, "the queue is emptied");
   assert.ok(
     s.out.calls.some((c) => c.kind === "send" && /Compaction already in progress/.test(c.text ?? "")),
@@ -469,40 +489,42 @@ test("compaction in flight in the drain: queued prompts are rejected with the B6
   );
 });
 
-test("queued mediaBatchPrompt (finalizing): after finalize, dispatched literally with images undefined (Review Focus #4)", async () => {
+test("queued mediaBatchPrompt: dispatched literally with images undefined (Review Focus #4)", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
   s.deps.downloadAttachment = async (item) => ({ path: `/tmp/${item.filename ?? "f"}`, isImage: false });
-  s.startFinalize();
+  // A dispatches immediately (gap open); the media batch queues behind it.
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "A" });
+  await tick(); await tick();
   await bridge.dispatch({
     kind: "mediaBatchPrompt",
     chatId: 7,
     items: [{ messageId: 1, fileId: "f1", mediaKind: "document", filename: "Q1.xlsx" }],
     caption: "/status check",
   });
-  assert.equal(s.pi.sentPrompts.length, 0, "queued while finalizing — not dispatched into a broken run");
-  s.releaseFinalize();
+  assert.equal(s.pi.sentPrompts.length, 1, "the media batch holds behind A's run-start gap");
+  bridge.onAgentSettled(); // the gap releases — the drain dispatches the batch
   await tick(); await tick(); await tick();
-  assert.equal(s.pi.sentPrompts.length, 1, "dispatches after finalize resolves");
-  const p = s.pi.sentPrompts[0]!;
+  assert.equal(s.pi.sentPrompts.length, 2, "dispatches once the queue drains");
+  const p = s.pi.sentPrompts[1]!;
   assert.equal(p.text, "/status check\n\n[Attached file: /tmp/Q1.xlsx]");
   assert.equal(p.deliverAs, "now");
   assert.equal(p.images, undefined, "non-image batch → no image parts");
   assert.equal(p.expandPromptTemplates, false, "literal — never template-expanded");
 });
 
-test("hasPendingPrompts(): true while prompts are queued behind an in-flight finalize, false once drained", async () => {
+test("hasPendingPrompts(): true while prompts are queued behind the run-start gap, false once drained", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
   assert.equal(bridge.hasPendingPrompts(), false);
-  s.startFinalize();
-  const dispatchP = bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" }); // dispatches now — gap open
   await tick();
-  assert.equal(bridge.hasPendingPrompts(), true, "B is queued behind m3");
-  s.releaseFinalize();
-  await dispatchP;
+  assert.equal(bridge.hasPendingPrompts(), false, "B is not queued — it dispatched immediately");
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
+  assert.equal(bridge.hasPendingPrompts(), true, "C is queued behind B's run-start gap");
+  bridge.onAgentSettled(); // the gap releases — the drain dispatches C
   await tick(); await tick(); await tick();
-  assert.equal(bridge.hasPendingPrompts(), false, "the queue is drained once the run starts");
+  assert.equal(bridge.hasPendingPrompts(), false, "the queue is drained");
 });
 
 test("isPreflightInFlight(): true between dispatch-now and agent_start, false after settle", async () => {

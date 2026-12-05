@@ -212,19 +212,22 @@ export interface BridgeDeps {
   /** Dialog mirroring host (absent when mirrorDialogs is off or tests don't exercise it). */
   dialogs?: DialogsPort;
   /**
-   * True while the previous run's finalize (m1→m2→m3) is in flight. When set,
-   * incoming prompts queue instead of racing the finalize — the T6 early
-   * draft is not raised until the run actually starts. Wired by index.ts to
-   * the current mirror; absent in tests that don't exercise it.
+   * True while the previous run's finalize (m1→m2→m3) is in flight. Polled in
+   * submitOrQueuePrompt's idle branch: an idle "now" dispatch during m3 goes
+   * out immediately (pi queues it internally) BUT still acks with
+   * ⚡️ Message queued and fires onQueuedAckSent — the plain ack send dismissed
+   * the ephemeral upload progress draft. Wired by index.ts to the current
+   * mirror; absent in tests that don't exercise it.
    */
   isFinalizing?: () => boolean;
   /**
-   * Resolves after the in-flight finalize has fully delivered (m1→m2→m3).
-   * NEVER whenSettled() — onAgentStart() replaces that promise with the next
-   * run's settlement. Wired by index.ts to the current mirror; absent in tests
-   * that don't exercise it (the drain then proceeds normally).
+   * Called immediately after a plain control send (⚡️ Message queued, the
+   * idle /stop notice, ⏹️ Stopping…, the B6 rejection) that could have
+   * dismissed an active ephemeral upload progress draft in Telegram — the
+   * mirror re-raises it below the control message. Wired by index.ts to
+   * currentMirror.reRaiseUploadDraft(); a no-op when no upload is active.
    */
-  whenFinalized?: () => Promise<void>;
+  onQueuedAckSent?: () => void;
 }
 
 export function timeAgo(ms: number, now = Date.now()): string {
@@ -357,8 +360,9 @@ export class SessionBridge {
   isCompacting(): boolean {
     return this.compactState !== undefined;
   }
-  /** True while prompts are queued behind an in-flight finalize/run — the
-   *  /stop path must forward to the bridge, never early-return the clear. */
+  /** True while prompts are queued behind the run-start preflight gap (or an
+   *  active queue) — the /stop path must forward to the bridge, never
+   *  early-return the clear. */
   hasPendingPrompts(): boolean {
     return this.pendingPrompts.length > 0;
   }
@@ -515,11 +519,10 @@ export class SessionBridge {
 
   /**
    * A run-start wait, with a cancel handle. Always queues a waiter — the
-   * race with whenFinalized() in the drain must actually wait for a run to
-   * start (agent_start/settle/dispose/the fallback timer); a fast-resolve
-   * here would spin the drain forever. `cancel()` removes the waiter when
-   * the other side of a Promise.race wins the race (a leaked waiter would
-   * fire stale waiters on the next agent_start).
+   * drain holds the queue here until a run actually starts (agent_start /
+   * settle / dispose / the 2 s fallback timer); a fast-resolve here would
+   * spin the drain forever. `cancel()` removes the waiter once it fired (a
+   * leaked waiter would fire stale waiters on the next agent_start).
    */
   private waitForRunStart(): { promise: Promise<void>; cancel: () => void } {
     let resolve!: () => void;
@@ -561,14 +564,20 @@ export class SessionBridge {
     const c = this.compactState;
     if (c && c.draftId !== 0)
       void out.sendDraft(c.chatId, c.draftId, COMPACT_DRAFT, true, true).catch(() => {});
+    // …and the same for an active m3 upload progress draft (best effort — a
+    // no-op when no upload is live).
+    this.deps.onQueuedAckSent?.();
   }
 
   /**
-   * The shared dispatch rule: busy → steer now; finalizing/starting/queued →
-   * queue (sync push + drain kick, then the queued ack); idle & ready → start
-   * the run with "now". The queued branch deliberately does NOT call
-   * onPromptAccepted — the T6 early draft belongs to the run that actually
-   * starts (the mirror spawns it from the real agent_start).
+   * The shared dispatch rule: busy → steer now; starting/queued → queue
+   * (sync push + drain kick, then the queued ack); idle & ready → start the
+   * run with "now" — EVEN while the previous run's finalize (m3) is in
+   * flight (pi queues the prompt internally; the dispatch still acks with
+   * ⚡️ Message queued and re-raises the upload draft via onQueuedAckSent).
+   * The queued branch deliberately does NOT call onPromptAccepted — the T6
+   * early draft belongs to the run that actually starts (the mirror spawns it
+   * from the real agent_start).
    */
   private async submitOrQueuePrompt(
     chatId: number,
@@ -594,20 +603,30 @@ export class SessionBridge {
       this.deps.onPromptAccepted?.();
       pi.sendPrompt(text, "steer", withOpts());
       await out.send(chatId, "⚡️ Message queued");
+      this.deps.onQueuedAckSent?.();
       return;
     }
-    // 2. Finalize in flight (even mid-m1/m2/m3), a run is starting, or earlier
-    // prompts are queued → queue (push + drain kick BEFORE any await).
-    if ((pi.isIdle() && this.deps.isFinalizing?.()) || this.startingRun || this.pendingPrompts.length > 0) {
+    // 2. A run is starting (preflight gap) or earlier prompts are queued →
+    // queue (push + drain kick BEFORE any await).
+    if (this.startingRun || this.pendingPrompts.length > 0) {
       this.pendingPrompts.push({ chatId, text, ...(opts?.images ? { images: opts.images } : {}), ...(opts?.expandPromptTemplates !== undefined ? { expandPromptTemplates: opts.expandPromptTemplates } : {}) });
       this.kickDrain();
       await out.send(chatId, "⚡️ Message queued");
+      this.deps.onQueuedAckSent?.();
       return;
     }
-    // 3. Idle & ready — dispatch immediately.
+    // 3. Idle & ready — dispatch immediately. Even while the previous run's
+    // finalize (m3) is in flight: pi queues the prompt internally, so the run
+    // starts the moment the previous one settles. The ack + re-raise still go
+    // out — the ⚡️ send dismissed the live upload progress draft.
+    const finalizing = this.deps.isFinalizing?.() ?? false;
     this.markStartingRun();
     this.deps.onPromptAccepted?.();
     pi.sendPrompt(text, "now", withOpts());
+    if (finalizing) {
+      await out.send(chatId, "⚡️ Message queued");
+      this.deps.onQueuedAckSent?.();
+    }
   }
 
   /** Single-flight drain (fire and forget). */
@@ -632,9 +651,8 @@ export class SessionBridge {
           if (this.disposed) return;
           continue;
         }
-        // 2. A run is in flight (concurrent TUI prompt) — steer everything
-        // queued into it (checked BEFORE isFinalizing so a TUI run steers
-        // immediately instead of waiting for m3).
+        // 2. A run is in flight (concurrent TUI prompt, or the dispatched
+        // prompt's run started) — steer everything queued into it.
         if (!this.deps.pi.isIdle()) {
           const queued = this.pendingPrompts.splice(0);
           for (const p of queued)
@@ -644,21 +662,9 @@ export class SessionBridge {
             });
           continue;
         }
-        // 3. Finalize in flight (pi is idle) — wait for the delivery, with
-        // a concurrent TUI onAgentStart racing in as the winner.
-        if (this.deps.isFinalizing?.() && this.deps.whenFinalized) {
-          const runStart = this.waitForRunStart();
-          try {
-            await Promise.race([this.deps.whenFinalized(), runStart.promise]);
-          } finally {
-            // Finalize won the race — the run-start waiter is stale and
-            // must not leak (it would fire on the next agent_start).
-            runStart.cancel();
-          }
-          if (this.disposed) return;
-          continue;
-        }
-        // 4. Idle & ready — dispatch the first one with "now".
+        // 3. Idle & ready — dispatch the first one with "now" (even while a
+        // finalize is in flight — pi queues it internally; the run starts the
+        // moment the previous one settles).
         // B6: a manual compaction is in flight (pi.isIdle() === true while
         // the compaction runs) — reject every queued prompt with the same
         // notice the direct prompt path uses, re-raise the compact draft
@@ -1120,10 +1126,12 @@ export class SessionBridge {
         if (pi.isIdle() && !this.startingRun && this.pendingPrompts.length > 0) {
           this.pendingPrompts = [];
           await out.send(action.chatId, "⏹️ Cleared queued message(s).");
+          this.deps.onQueuedAckSent?.(); // the plain send may have dismissed the upload draft
           return;
         }
         if (pi.isIdle() && !this.startingRun) {
           await out.send(action.chatId, "Nothing to stop — session is idle.");
+          this.deps.onQueuedAckSent?.(); // e.g. during m3 — bring the 📤 draft back
           return;
         }
         // A run is active or starting (preflight in flight — pi.isIdle() is
@@ -1150,6 +1158,7 @@ export class SessionBridge {
           pi.abort();
         }
         const stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
+        this.deps.onQueuedAckSent?.(); // the plain send may have dismissed the upload draft (Run 1's m3)
         if (stopMsg !== undefined) void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️"); // waits for the aborted turn to end
         return;
       }

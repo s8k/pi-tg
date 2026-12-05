@@ -222,13 +222,13 @@ export default function piTelegram(pi: ExtensionAPI): void {
       onPromptAccepted: () => safeCall(() => currentMirror?.onPromptAccepted()),
       onDraftStopped: (draftId: number) => safeCall(() => currentMirror?.onDraftStopped(draftId)),
       onPreflightAbort: () => safeCall(() => currentMirror?.cancelEarlyDraft()),
-      // The prompt queue (event-driven): isFinalizing() is polled by the bridge
-      // (a prompt that arrives while m1→m2→m3 is in flight queues instead of
-      // racing it); whenFinalized() resolves once the finalize has fully
-      // delivered — NEVER whenSettled(), which onAgentStart() would replace
-      // with the next run's settlement promise.
+      // The prompt queue (event-driven): isFinalizing() is polled by the
+      // bridge — a prompt arriving while m1→m2→m3 is in flight dispatches
+      // IMMEDIATELY ("now"; pi queues it internally) but still acks and
+      // re-raises the upload draft. onQueuedAckSent fires after every plain
+      // control send that could dismiss the ephemeral 📤 progress draft.
       isFinalizing: () => currentMirror?.isFinalizing() ?? false,
-      whenFinalized: () => currentMirror?.whenFinalized() ?? Promise.resolve(),
+      onQueuedAckSent: () => safeCall(() => currentMirror?.reRaiseUploadDraft()),
       // Inbound media: pre-check the size (Telegram's 20 MB bot download
       // cap), resolve the file_id to a path, download the bytes, and persist
       // the file (mode 0600) — the bridge turns the path/mimeType/base64 into
@@ -409,6 +409,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
         bridge.isPreflightInFlight();
       if (!bridgeHasWork && clearedMedia) {
         await out.send(action.chatId, "⏹️ Cleared queued message(s).");
+        safeCall(() => currentMirror?.reRaiseUploadDraft()); // the plain send may have dismissed the 📤 draft
         return;
       }
       // Otherwise the stop falls through to the common path (encodeInternal →
