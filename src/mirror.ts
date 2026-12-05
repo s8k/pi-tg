@@ -74,9 +74,9 @@ import type { Out } from "./session-bridge.ts";
 import type { TelegramState } from "./state.ts";
 import type { OutputLevel, TelegramConfig } from "./config.ts";
 import { RICH_CAP, DRAFT_TAIL_CAP, escapeHtml, toolArgsJson, extractWhy, chunkText, type ToolState } from "./markdown.ts";
-import { mdToBlocks, foldBlocks, tailBlocks, chunkBlocks, blocksToPlainText, blocksLen, blockCount, type TgBlock } from "./rich-blocks.ts";
+import { mdToBlocks, foldBlocks, tailBlocks, chunkBlocks, blocksToPlainText, blocksLen, blockCount, type TgBlock, type TgRichText } from "./rich-blocks.ts";
 import { TgError, FileAccessError } from "./telegram-client.ts";
-import { preflightAndGroupFiles, type ExcludedFile } from "./files.ts";
+import { preflightAndGroupFiles, formatUploadProgressParts, type ExcludedFile, type UploadProgressEvent } from "./files.ts";
 import type { OutFile } from "./files.ts";
 
 export interface MirrorMessage {
@@ -265,6 +265,19 @@ export function mirrorBlocks(log: LogBlock[], opts: { tail?: string; bottom: Bot
   if (bottomText) parts.push(para(bottomText));
   if (bottom.kind === "error" && bottomText && parts.length > 1) parts.push({ type: "divider" });
   return parts;
+}
+
+/**
+ * The m3 upload progress draft's blocks: ONE paragraph — the header line, a
+ * newline, the 10-slot bar as inline `code`, the shared-unit size pair, and
+ * (multi-file only) the Current: line. blocksToPlainText renders exactly the
+ * 2-line / 3-line spec text the tests assert.
+ */
+export function uploadProgressBlocks(input: Parameters<typeof formatUploadProgressParts>[0]): TgBlock[] {
+  const parts = formatUploadProgressParts(input);
+  const text: TgRichText = [parts.headerLine, "\n", { type: "code", text: parts.bar }, ` ${parts.sizePair}`];
+  if (parts.currentLine !== undefined) text.push("\n", parts.currentLine);
+  return [{ type: "paragraph", text }];
 }
 
 export function bottomLineText(bottom: BottomLine): string {
@@ -548,6 +561,17 @@ export class Mirror {
   private finalizingCount = 0;
   /** m3's "upload_document" heartbeat (t=0, then every 4s while m3 is in flight). */
   private uploadHeartbeatTimer: unknown;
+  // ── m3 upload progress draft (📤 Sending …) — isolated from the run
+  // draft's nextDraftAt/pending/inflight pacing so a waiting Run 2 draft
+  // spawns immediately at t=0 when deliverFiles finishes.
+  private uploadActive = false;
+  private uploadDraftChat: number | undefined;
+  private uploadDraftId = 0;
+  private uploadNextDraftAt = 0; // earliest time the next throttled progress send may go out
+  private uploadThrottleTimer: unknown;
+  private uploadKeepAliveTimer: unknown; // cfg.draftHeartbeatMs — slow uploads never expire
+  private uploadInflight: Promise<void> | undefined;
+  private uploadLatest: TgBlock[] | undefined; // latest progress blocks (latest state wins)
 
   constructor(deps: MirrorDeps) {
     this.deps = deps;
@@ -1188,14 +1212,18 @@ export class Mirror {
           await this.runDraftOnce(snap.draftId, this.draftContentFrom(snap.bottom, snap), false /* no Stop button — the run is over */);
         // step 2 — m1: the work log + the Completed marker (the answer is cut).
         // SILENT: the notification belongs to the final answer (m2)/attachments (m3) only.
-        await this.sendPersistent(chatId, mirrorBlocks(snap.log, { bottom: snap.bottom, tokens: snap.tokens }), { disableNotification: true });
+        const m1Id = await this.sendPersistent(chatId, mirrorBlocks(snap.log, { bottom: snap.bottom, tokens: snap.tokens }), { disableNotification: true });
         // step 3 — m2: the final answer, its own message. SILENT when m3
         // notifies (the attachments' notification is the one the user feels).
+        let m2Id: number | undefined;
         if (snap.tail.trim())
-          await this.sendPersistent(chatId, mdToBlocks(snap.tail), { disableNotification: snap.files.length > 0 });
-        // step 4 — m3: the staged files — the one send that notifies.
+          m2Id = await this.sendPersistent(chatId, mdToBlocks(snap.tail), { disableNotification: snap.files.length > 0 });
+        // step 4 — m3: the staged files — the one send that notifies. Always
+        // replies to the turn's preceding persistent message: m2's LAST chunk
+        // (fallback m1) — allow_sending_without_reply keeps a deleted anchor
+        // from failing the upload.
         if (snap.files.length > 0)
-          await this.deliverFiles(chatId, snap.files);
+          await this.deliverFiles(chatId, snap.files, { replyToId: m2Id ?? m1Id });
         return;
       }
       // minimal (or a clean end with no answer and no files) = ONE persistent
@@ -1204,12 +1232,18 @@ export class Mirror {
       const log = blocksForLevel(snap.level, snap.log);
       const tail = snap.endKind === "error" && snap.tail.trim() ? `${snap.tail.trimEnd()}\n\n⚠ incomplete` : snap.tail;
       const blocks = mirrorBlocks(log, { tail, bottom: snap.bottom, tokens: snap.tokens }); // full content — chunked, never tail-capped
+      let msgId: number | undefined;
       if (blocks.length > 0)
         // D4: a stop end's message is SILENT (no notification) — an error end
         // notifies (the error is the final word the user must see).
-        await this.sendPersistent(chatId, blocks, { disableNotification: snap.endKind === "stop" || snap.files.length > 0 });
+        msgId = await this.sendPersistent(chatId, blocks, { disableNotification: snap.endKind === "stop" || snap.files.length > 0 });
       if (snap.files.length > 0)
-        await this.deliverFiles(chatId, snap.files);
+        await this.deliverFiles(chatId, snap.files, {
+          replyToId: msgId,
+          // degenerate minimal case: no persistent message went out before m3 —
+          // the run's live draft is still on screen; the progress draft reuses it
+          ...(blocks.length === 0 ? { reuseDraftId: snap.draftId } : {}),
+        });
     } finally {
       this.finalizingCount--;
       settle?.();
@@ -1231,23 +1265,105 @@ export class Mirror {
    * throws FileAccessError for an overgrown file) — growth between batches or
    * across 429 retries is never streamed.
    */
-  private async deliverFiles(chatId: number, files: OutFile[]): Promise<void> {
+  private async deliverFiles(
+    chatId: number,
+    files: OutFile[],
+    opts?: { silent?: boolean; replyToId?: number; reuseDraftId?: number },
+  ): Promise<void> {
     if (files.length === 0) return;
     const { batches, excluded: preflightExcluded } = preflightAndGroupFiles(files, this.deps.cfg.maxFileBytes);
     const excluded: ExcludedFile[] = [...preflightExcluded];
     let notified = false;
     if (batches.length > 0) this.armUploadHeartbeat(chatId);
+    const showProgress = this.deps.cfg.level !== "mute" && this.deps.getChatId() !== undefined;
+    let completedFiles = 0;
+    let completedBytes = 0;
+    if (batches.length > 0 && showProgress) {
+      // The ephemeral progress draft spawns right BELOW m2 (stable id — a
+      // fresh draft_id re-raises below the last persistent message) — or
+      // reuses the run's live draft id in the degenerate no-message case.
+      this.uploadActive = true;
+      this.uploadDraftChat = chatId;
+      this.uploadDraftId =
+        opts?.reuseDraftId !== undefined && opts.reuseDraftId !== 0
+          ? opts.reuseDraftId
+          : this.stableDraftId || (this.stableDraftId = this.newDraftId());
+    }
     try {
       for (let b = 0; b < batches.length; b++) {
         const current = [...batches[b]!];
         const isLastBatch = b === batches.length - 1;
-        const disableNotification = !isLastBatch;
+        // silent (mid-steer flush): every batch AND every ⚠️ exclusion notice
+        // is silent — the user's phone must not buzz mid-run.
+        const disableNotification = opts?.silent === true ? true : !isLastBatch;
         let attempt = 0;
         for (;;) {
           if (current.length === 0) break;
+          // Live GLOBAL totals for the progress draft — recomputed per ATTEMPT
+          // ("N of M" counts delivered + remaining files across ALL batches; a
+          // FileAccessError splice shrinks M automatically, turning the 3-line
+          // multi-file card into the 2-line single-file card).
+          let currentBytes = 0;
+          for (const f of current) currentBytes += f.size;
+          let futureFiles = 0;
+          let futureBytes = 0;
+          for (let j = b + 1; j < batches.length; j++) {
+            futureFiles += batches[j]!.length;
+            for (const f of batches[j]!) futureBytes += f.size;
+          }
+          const totalFiles = completedFiles + current.length + futureFiles;
+          const totalBytes = completedBytes + currentBytes + futureBytes;
+          if (showProgress && this.uploadActive && current.length > 0) {
+            // t=0 progress draft — re-raised below the previous batch/m2 so
+            // multi-batch uploads never sit silent between batches.
+            const first = current[0]!;
+            this.uploadLatest = uploadProgressBlocks({
+              currentFileNumber: completedFiles + 1,
+              totalFiles,
+              uploadedBytes: completedBytes,
+              totalBytes,
+              filename: first.filename,
+              fileSize: first.size,
+            });
+            await this.sendUploadDraftNow();
+          }
+          const onProgress: ((ev: UploadProgressEvent) => void) | undefined =
+            showProgress
+              ? (ev: UploadProgressEvent): void => {
+                  if (!this.uploadActive) return;
+                  this.uploadLatest = uploadProgressBlocks({
+                    currentFileNumber: completedFiles + ev.fileIndex + 1,
+                    totalFiles,
+                    uploadedBytes: Math.min(totalBytes, completedBytes + ev.batchBytesSent),
+                    totalBytes,
+                    filename: ev.filename,
+                    fileSize: ev.fileSize,
+                  });
+                  // Ghost-guard (Review Focus #1): the final batch yielded its
+                  // last byte — all bytes are with fetch and Telegram is about
+                  // to commit the message (which clears the draft). Schedule no
+                  // trailing send; only the keepalive timer stays armed while
+                  // the HTTP response is awaited.
+                  if (isLastBatch && ev.batchBytesSent >= currentBytes) {
+                    if (this.uploadThrottleTimer !== undefined) {
+                      this.deps.clearTimer(this.uploadThrottleTimer);
+                      this.uploadThrottleTimer = undefined;
+                    }
+                    return;
+                  }
+                  this.scheduleUploadDraft();
+                }
+              : undefined;
           try {
-            await this.deps.out.sendFileBatch(chatId, current, { disableNotification, maxFileBytes: this.deps.cfg.maxFileBytes });
+            await this.deps.out.sendFileBatch(chatId, current, {
+              disableNotification,
+              maxFileBytes: this.deps.cfg.maxFileBytes,
+              ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
+              ...(onProgress !== undefined ? { onProgress } : {}),
+            });
             if (!disableNotification) notified = true;
+            completedFiles += current.length;
+            completedBytes += currentBytes;
             break;
           } catch (err) {
             if (err instanceof FileAccessError) {
@@ -1280,14 +1396,109 @@ export class Mirror {
       }
     } finally {
       this.clearUploadHeartbeat();
+      await this.stopUploadDraft();
     }
     for (let i = 0; i < excluded.length; i++) {
       const { filename, reason } = excluded[i]!;
       await this.deps.out.send(chatId, `⚠️ ${filename}: ${reason}`, {
         parseMode: null,
-        disableNotification: notified || i < excluded.length - 1,
+        disableNotification: opts?.silent === true || notified || i < excluded.length - 1,
       });
     }
+  }
+
+  // ───────────────── upload progress draft (📤 Sending …) ─────────────────
+
+  /** True while the m3 upload progress draft is live (re-raise target). */
+  private uploadDraftLive(): boolean {
+    return this.uploadActive && this.uploadDraftChat !== undefined && this.uploadLatest !== undefined;
+  }
+
+  /**
+   * Re-raise the live upload progress draft IMMEDIATELY (a plain control send
+   * — ⚡️ Message queued, a B6 rejection — dismissed the ephemeral draft; this
+   * puts the progress bar back below it without waiting for the next tick).
+   * No-op when no upload progress draft is active.
+   */
+  reRaiseUploadDraft(): void {
+    if (!this.uploadDraftLive()) return;
+    if (this.uploadThrottleTimer !== undefined) {
+      this.deps.clearTimer(this.uploadThrottleTimer);
+      this.uploadThrottleTimer = undefined;
+    }
+    void this.sendUploadDraftNow();
+  }
+
+  /** One upload progress draft send (latest blocks win; best effort). */
+  private sendUploadDraftNow(): Promise<void> {
+    const latest = this.uploadLatest;
+    const chatId = this.uploadDraftChat;
+    if (latest === undefined || chatId === undefined) return Promise.resolve();
+    const run = (async (): Promise<void> => {
+      try {
+        const up = await this.deps.out.sendDraft(chatId, this.uploadDraftId, latest, false /* canStop — no Stop on an upload */, true /* keepOnStop */);
+        if (!up) {
+          // The stream is dead — rotate to a fresh id for the rest of the upload.
+          this.stableDraftId = this.newDraftId();
+          this.uploadDraftId = this.stableDraftId;
+        }
+      } catch {
+        // best effort — the next progress tick retries on the throttle window
+      }
+      this.uploadNextDraftAt = this.deps.now() + this.deps.cfg.streamEditMs;
+      this.armUploadKeepAlive(chatId);
+    })();
+    this.uploadInflight = run;
+    void run.finally(() => {
+      if (this.uploadInflight === run) this.uploadInflight = undefined;
+    });
+    return run;
+  }
+
+  /** Throttled scheduling: send now when the window is open, else arm one timer. */
+  private scheduleUploadDraft(): void {
+    if (!this.uploadDraftLive()) return;
+    const delay = this.uploadNextDraftAt - this.deps.now();
+    if (delay <= 0) {
+      void this.sendUploadDraftNow();
+      return;
+    }
+    if (this.uploadThrottleTimer !== undefined) return; // one timer — latest state wins
+    this.uploadThrottleTimer = this.deps.setTimer(() => {
+      this.uploadThrottleTimer = undefined;
+      if (!this.uploadDraftLive()) return;
+      void this.sendUploadDraftNow();
+    }, delay);
+  }
+
+  /** The ~30 s-expiry keepalive: re-send the progress draft every draftHeartbeatMs. */
+  private armUploadKeepAlive(chatId: number): void {
+    if (this.uploadKeepAliveTimer !== undefined) {
+      this.deps.clearTimer(this.uploadKeepAliveTimer);
+      this.uploadKeepAliveTimer = undefined;
+    }
+    this.uploadKeepAliveTimer = this.deps.setTimer(() => {
+      this.uploadKeepAliveTimer = undefined;
+      if (!this.uploadDraftLive()) return;
+      void this.sendUploadDraftNow();
+    }, this.deps.cfg.draftHeartbeatMs);
+  }
+
+  /** End of deliverFiles: cancel both timers, await any in-flight send, retire the state. */
+  private async stopUploadDraft(): Promise<void> {
+    this.uploadActive = false; // first — a firing timer must find nothing to send
+    if (this.uploadThrottleTimer !== undefined) {
+      this.deps.clearTimer(this.uploadThrottleTimer);
+      this.uploadThrottleTimer = undefined;
+    }
+    if (this.uploadKeepAliveTimer !== undefined) {
+      this.deps.clearTimer(this.uploadKeepAliveTimer);
+      this.uploadKeepAliveTimer = undefined;
+    }
+    const inflight = this.uploadInflight;
+    if (inflight) await inflight.catch(() => {});
+    this.uploadLatest = undefined;
+    this.uploadDraftChat = undefined;
   }
 
   // ───────────────────── upload heartbeat (m3) ─────────────────────
@@ -1328,27 +1539,38 @@ export class Mirror {
    * chunks that already landed are never re-sent (duplication). A 400 that
    * survives the plain rung rethrows without retrying. The `thinking` block is
    * draft-only and never reaches this path (finalization builds with a
-   * non-thinking bottom).
+   * non-thinking bottom). Returns the LAST sent chunk's message_id (rich
+   * chunks OR the plain-fallback chunks) — the m3 reply anchor.
    */
-  private async deliverOnce(chatId: number, blocks: TgBlock[], opts?: { disableNotification?: boolean }): Promise<void> {
+  private async deliverOnce(chatId: number, blocks: TgBlock[], opts?: { disableNotification?: boolean }): Promise<number | undefined> {
     // the silence flag survives the rich → plain fallback chain
     const silence = opts?.disableNotification ? { disableNotification: true } : undefined;
     const { out } = this.deps;
     const folded = foldBlocks(blocks, this.deps.cfg.codeFoldLines);
     const pieces = blocksLen(folded) <= RICH_CAP && blockCount(folded) <= 480 ? [folded] : chunkBlocks(folded, RICH_CAP);
+    let lastId: number | undefined;
     let i = 0;
     try {
-      for (; i < pieces.length; i++) await out.sendRich(chatId, pieces[i]!, silence);
-      return;
+      for (; i < pieces.length; i++) {
+        const id = await out.sendRich(chatId, pieces[i]!, silence);
+        if (id !== undefined) lastId = id;
+      }
+      return lastId;
     } catch (err) {
       if (!(err instanceof TgError && err.code === 400)) throw err;
     }
     // chunks 0..i-1 already landed — re-send ONLY i..end as plain text
-    for (const chunk of chunkText(blocksToPlainText(pieces.slice(i).flat()))) await out.send(chatId, chunk, { parseMode: null, ...silence });
+    for (const chunk of chunkText(blocksToPlainText(pieces.slice(i).flat()))) {
+      const id = await out.send(chatId, chunk, { parseMode: null, ...silence });
+      if (id !== undefined) lastId = id;
+    }
+    return lastId;
   }
 
-  /** Up to PERSIST_ATTEMPTS with 1s/2s/4s backoff, honoring a 429's retry_after. */
-  private async sendPersistent(chatId: number, blocks: TgBlock[], opts?: { disableNotification?: boolean }): Promise<void> {
+  /** Up to PERSIST_ATTEMPTS with 1s/2s/4s backoff, honoring a 429's retry_after.
+   * Resolves with the last sent chunk's message_id (undefined when nothing was
+   * sent) — the m3 reply anchor (m2 fallback m1). */
+  private async sendPersistent(chatId: number, blocks: TgBlock[], opts?: { disableNotification?: boolean }): Promise<number | undefined> {
     let lastErr: unknown;
     for (let attempt = 1; attempt <= PERSIST_ATTEMPTS; attempt++) {
       if (attempt > 1) {
@@ -1357,8 +1579,7 @@ export class Mirror {
         await this.sleep(delay);
       }
       try {
-        await this.deliverOnce(chatId, blocks, opts);
-        return;
+        return await this.deliverOnce(chatId, blocks, opts);
       } catch (err) {
         lastErr = err;
         if (err instanceof TgError && err.code === 400) throw err; // all levels failed to parse — retrying is pointless
