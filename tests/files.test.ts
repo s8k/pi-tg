@@ -14,6 +14,7 @@ import {
   stageLocalFile,
   mimeFor,
   preflightAndGroupFiles,
+  formatUploadProgressParts,
   GROUP_MAX_BYTES,
   GROUP_MAX_FILES,
   TG_MAX_DOWNLOAD_BYTES,
@@ -34,6 +35,67 @@ after(() => {
   for (const d of tempDirs) {
     try { rmSync(d, { recursive: true, force: true }); } catch { /* already gone */ }
   }
+});
+
+// ── Upload progress formatting (unified upload progress draft) ──
+
+test("formatUploadProgressParts: single file → 2-line card (no Current line)", () => {
+  const MB = 1024 * 1024;
+  const p = formatUploadProgressParts({
+    currentFileNumber: 1,
+    totalFiles: 1,
+    uploadedBytes: 1.2 * MB,
+    totalBytes: 5.5 * MB,
+    filename: "video_clip.mp4",
+    fileSize: 5.5 * MB,
+  });
+  assert.equal(p.headerLine, "📤 Sending video_clip.mp4");
+  assert.equal(p.bar, "[ ￭￭････････ ]", `round((1.2/5.5)*10) = 2 filled, got ${p.bar}`);
+  assert.equal(p.sizePair, "1.2 / 5.5 MB");
+  assert.equal(p.currentLine, undefined, "single file has no Current: line");
+});
+
+test("formatUploadProgressParts: multi file → 3-line card with Current line", () => {
+  const MB = 1024 * 1024;
+  const p = formatUploadProgressParts({
+    currentFileNumber: 2,
+    totalFiles: 10,
+    uploadedBytes: 12.4 * MB,
+    totalBytes: 44.4 * MB,
+    filename: "video_clip.mp4",
+    fileSize: 5.5 * MB,
+  });
+  assert.equal(p.headerLine, "📤 Sending 2 of 10 files");
+  assert.equal(p.bar, "[ ￭￭￭･･･････ ]", `round((12.4/44.4)*10) = 3 filled, got ${p.bar}`);
+  assert.equal(p.sizePair, "12.4 / 44.4 MB");
+  assert.equal(p.currentLine, "Current: video_clip.mp4 (5.5 MB)");
+});
+
+test("formatUploadProgressParts: shared unit scaling — KB keeps both numbers in KB", () => {
+  const p = formatUploadProgressParts({
+    currentFileNumber: 1,
+    totalFiles: 1,
+    uploadedBytes: 500,
+    totalBytes: 512 * 1024,
+    filename: "small.bin",
+    fileSize: 512 * 1024,
+  });
+  assert.equal(p.sizePair, "0.5 / 512.0 KB", "uploaded is formatted in the TOTAL's unit");
+  assert.equal(p.bar, "[ ･･････････ ]", "0.1% rounds to 0 filled slots");
+});
+
+test("formatUploadProgressParts: clamping — bytes past total fill the bar and cap the pair", () => {
+  const p = formatUploadProgressParts({
+    currentFileNumber: 3,
+    totalFiles: 2,
+    uploadedBytes: 900,
+    totalBytes: 800,
+    filename: "tiny.bin",
+    fileSize: 800,
+  });
+  assert.equal(p.bar, "[ ￭￭￭￭￭￭￭￭￭￭ ]", "900/800 clamps to a full bar");
+  assert.equal(p.sizePair, "800 / 800 B", "both numbers cap at the total");
+  assert.equal(p.headerLine, "📤 Sending 2 of 2 files", "file number clamps to totalFiles");
 });
 
 test("TG_MAX_DOWNLOAD_BYTES is the public getFile 20 MB cap", () => {

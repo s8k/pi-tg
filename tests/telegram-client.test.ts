@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, statSync, rmSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TelegramClient, TgError, TgNetworkError, pollLoop, encodeMultipartFilename, buildMultipartStream, FileAccessError } from "../src/telegram-client.ts";
+import type { UploadProgressEvent } from "../src/files.ts";
 import type { FetchLike, InputRichMessage } from "../src/telegram-client.ts";
 import { BOT_COMMANDS } from "../src/bot-commands.ts";
 import { makeFakeFetch } from "./fake-fetch.ts";
@@ -821,4 +822,99 @@ test("buildMultipartStream: throws when a file has no field name (explicit field
   assert.throws(() => buildMultipartStream([file], {}, []), /missing field name for file #0/);
   // an explicit field name is accepted
   assert.ok(buildMultipartStream([file], { chat_id: "7" }, ["document"]));
+});
+
+// ── Upload byte progress (unified upload progress draft) ──
+
+test("buildMultipartStream: onProgress reports file start (0 bytes) and per-chunk bytes up to the exact total", async () => {
+  const dir = tempDir("pi-tg-client-");
+  const a = freshFile(dir, "big.bin", 200 * 1024);
+  const b = freshFile(dir, "small.bin", 10 * 1024);
+  const events: UploadProgressEvent[] = [];
+  const { body } = buildMultipartStream([a, b], { chat_id: "7" }, ["f0", "f1"], undefined, (ev) => events.push({ ...ev }));
+  const reader = body.getReader();
+  for (;;) {
+    const { done } = await reader.read();
+    if (done) break;
+  }
+  assert.ok(events.length >= 3, `expected several progress events, got ${events.length}`);
+  assert.equal(events[0]!.fileIndex, 0, "the first event is before file 0's bytes");
+  assert.equal(events[0]!.filename, "big.bin");
+  assert.equal(events[0]!.fileSize, 200 * 1024);
+  assert.equal(events[0]!.batchBytesSent, 0, "file 0 starts at 0 bytes");
+  const big = events.filter((e) => e.fileIndex === 0);
+  assert.ok(big.length >= 2, `a 200 KB file streams in multiple chunks (${big.length} events)`);
+  for (let i = 1; i < big.length; i++)
+    assert.ok(big[i]!.batchBytesSent > big[i - 1]!.batchBytesSent, "bytes grow monotonically within a file");
+  assert.equal(big[big.length - 1]!.batchBytesSent, 200 * 1024, "file 0 ends at its exact size");
+  const small = events.filter((e) => e.fileIndex === 1);
+  assert.equal(small[0]!.batchBytesSent, 200 * 1024, "file 1 starts at file 0's end");
+  assert.equal(small[small.length - 1]!.batchBytesSent, 210 * 1024, "the last event is the exact total");
+  assert.equal(events[events.length - 1]!.batchBytesSent, 210 * 1024);
+});
+
+test("sendDocument: 429 retry mid-stream resets batch progress (Review Focus #2)", async () => {
+  const dir = tempDir("pi-tg-client-");
+  const f = freshFile(dir, "vid.bin", 100 * 1024);
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 1, chat: { id: 7, type: "private" }, date: 1 } } }));
+  ff.queue.push({ status: 429, body: { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 0 } } });
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl, sleep: async () => {} });
+  const events: UploadProgressEvent[] = [];
+  await c.sendDocument(7, { path: f.path, filename: f.filename, size: f.size }, { onProgress: (ev) => events.push(ev) });
+  assert.ok(events.every((e) => e.batchBytesSent <= f.size), `progress never exceeds the file size (max ${Math.max(...events.map((e) => e.batchBytesSent))})`);
+  // the reset: a batchBytesSent-0 event AFTER a positive one (attempt 2 restarts)
+  let sawPositive = false;
+  let sawReset = false;
+  for (const e of events) {
+    if (e.batchBytesSent > 0) sawPositive = true;
+    else if (sawPositive) sawReset = true;
+  }
+  assert.ok(sawReset, "attempt 2 restarts batch progress from 0 instead of accumulating");
+  assert.equal(ff.calls.length, 2);
+});
+
+test("sendDocument/sendMediaGroup: replyToId serializes reply_parameters; omitted when undefined", async () => {
+  const dir = tempDir("pi-tg-client-");
+  const a = freshFile(dir, "a.png", 3);
+  const b = freshFile(dir, "b.png", 4);
+  const okDoc = { status: 200, body: { ok: true, result: { message_id: 9, chat: { id: 7, type: "private" }, date: 1 } } };
+  const okGroup = { status: 200, body: { ok: true, result: [{ message_id: 1, chat: { id: 7, type: "private" }, date: 1 }, { message_id: 2, chat: { id: 7, type: "private" }, date: 2 }] } };
+
+  // sendDocument WITH replyToId
+  let ff = makeFakeFetch(() => okDoc);
+  let c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await c.sendDocument(7, { path: a.path, filename: a.filename, size: a.size }, { replyToId: 777 });
+  let text = Buffer.from(ff.calls[0].capturedBodyBytes!).toString("latin1");
+  assert.ok(text.includes('name="reply_parameters"'), "reply_parameters field present");
+  const rpDoc = text.match(/name="reply_parameters"[\s\S]*?\r\n\r\n([^\r\n]+)\r\n/)![1]!;
+  assert.equal(rpDoc, '{"message_id":777,"allow_sending_without_reply":true}');
+
+  // sendDocument WITHOUT replyToId → omitted
+  ff = makeFakeFetch(() => okDoc);
+  c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await c.sendDocument(7, { path: a.path, filename: a.filename, size: a.size });
+  text = Buffer.from(ff.calls[0].capturedBodyBytes!).toString("latin1");
+  assert.ok(!text.includes('name="reply_parameters"'), "reply_parameters omitted when replyToId is undefined");
+
+  // sendMediaGroup WITH replyToId
+  ff = makeFakeFetch(() => okGroup);
+  c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await c.sendMediaGroup(7, [
+    { path: a.path, filename: a.filename, size: a.size },
+    { path: b.path, filename: b.filename, size: b.size },
+  ], { replyToId: 42 });
+  text = Buffer.from(ff.calls[0].capturedBodyBytes!).toString("latin1");
+  assert.ok(text.includes('name="reply_parameters"'));
+  const rpGroup = text.match(/name="reply_parameters"[\s\S]*?\r\n\r\n([^\r\n]+)\r\n/)![1]!;
+  assert.equal(rpGroup, '{"message_id":42,"allow_sending_without_reply":true}');
+
+  // sendMediaGroup WITHOUT replyToId → omitted
+  ff = makeFakeFetch(() => okGroup);
+  c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  await c.sendMediaGroup(7, [
+    { path: a.path, filename: a.filename, size: a.size },
+    { path: b.path, filename: b.filename, size: b.size },
+  ]);
+  text = Buffer.from(ff.calls[0].capturedBodyBytes!).toString("latin1");
+  assert.ok(!text.includes('name="reply_parameters"'));
 });

@@ -832,6 +832,44 @@ test("makeOut: sendFileBatch — 1 file → sendDocument; 3 files → sendMediaG
   assert.deepEqual(state.sentIds(), [501, 601, 602, 603]);
 });
 
+test("makeOut: sendFileBatch forwards replyToId + onProgress to sendDocument (1 file) and sendMediaGroup (2+ files)", async () => {
+  const seen: { method: string; opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: unknown } }[] = [];
+  const onProgress = (): void => {};
+  const client: ClientLike = {
+    sendMessage: async () => ({ message_id: 0 }),
+    editMessageText: async () => true,
+    deleteMessage: async () => {},
+    sendRichMessage: async () => ({ message_id: 0 }),
+    editRichMessage: async () => true,
+    sendRichMessageDraft: async () => true,
+    sendDocument: async (_chatId, _file, opts) => {
+      seen.push({ method: "document", opts });
+      return { message_id: 501 };
+    },
+    sendMediaGroup: async (_chatId, files, opts) => {
+      seen.push({ method: "mediaGroup", opts });
+      return files.map(() => ({ message_id: 601 }));
+    },
+  };
+  const out = makeOut(client, new TelegramState(), async () => {});
+  await out.sendFileBatch(7, [{ path: "/proj/a.png", filename: "a.png", size: 1 }], { replyToId: 321, onProgress });
+  await out.sendFileBatch(
+    7,
+    [
+      { path: "/proj/a.png", filename: "a.png", size: 1 },
+      { path: "/proj/b.png", filename: "b.png", size: 1 },
+    ],
+    { replyToId: 321, onProgress },
+  );
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.method, "document");
+  assert.equal(seen[0]!.opts?.replyToId, 321, "replyToId forwarded to sendDocument");
+  assert.equal(seen[0]!.opts?.onProgress, onProgress, "onProgress forwarded to sendDocument");
+  assert.equal(seen[1]!.method, "mediaGroup");
+  assert.equal(seen[1]!.opts?.replyToId, 321, "replyToId forwarded to sendMediaGroup");
+  assert.equal(seen[1]!.opts?.onProgress, onProgress, "onProgress forwarded to sendMediaGroup");
+});
+
 test("makeOut: sendChatAction passthrough — present on the client → forwarded; absent → no-op fallback", async () => {
   const forwarded: { chatId: number; action: string }[] = [];
   const clientWith: ClientLike = {

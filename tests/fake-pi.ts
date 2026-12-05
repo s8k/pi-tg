@@ -1,7 +1,7 @@
 import type { TelegramPi, PiModelInfo, PiSessionInfo, PiContextUsage, PiImageInput } from "../src/session-bridge.ts";
 import type { PiModel, PiThinkingLevel } from "../src/thinking.ts";
 import { blocksToPlainText, type TgBlock } from "../src/rich-blocks.ts";
-import type { OutFile } from "../src/files.ts";
+import type { OutFile, UploadProgressEvent } from "../src/files.ts";
 
 export interface FakePiOptions {
   cwd?: string;
@@ -114,7 +114,7 @@ export interface FakeOutCall {
   blocks?: TgBlock[];
   files?: OutFile[];
   action?: "upload_document";
-  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean; maxFileBytes?: number };
+  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean; maxFileBytes?: number; onProgress?: (ev: UploadProgressEvent) => void };
   draftId?: number;
   canStop?: boolean;
   keepOnStop?: boolean;
@@ -135,6 +135,12 @@ export class FakeOut {
   sendFileBatchFailsWith: Error | undefined;
   /** Fail sendChatAction (the m3 heartbeat) — the mirror must swallow. */
   sendChatActionFailsWith: Error | undefined;
+  /**
+   * Hook invoked at the START of every sendFileBatch (before the attempt
+   * counter / failure script / call recording) — Mirror tests use it to gate
+   * uploads and drive opts?.onProgress(...) deterministically.
+   */
+  onSendFileBatch?: (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void }) => Promise<void> | void;
 
   send = async (chatId: number, text: string, opts?: FakeOutCall["opts"]): Promise<number | undefined> => {
     if (this.sendFailsWith) throw this.sendFailsWith;
@@ -166,7 +172,12 @@ export class FakeOut {
     this.calls.push({ kind: "sendDraft", chatId, blocks, text: blocksToPlainText(blocks), draftId, canStop, keepOnStop });
     return true;
   };
-  sendFileBatch = async (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<number[]> => {
+  sendFileBatch = async (
+    chatId: number,
+    batch: OutFile[],
+    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void },
+  ): Promise<number[]> => {
+    await this.onSendFileBatch?.(chatId, batch, opts);
     const attempt = this.sendFileBatchAttempts++;
     const err = this.sendFileBatchFailScript ? this.sendFileBatchFailScript(attempt, batch) : this.sendFileBatchFailsWith;
     if (err) throw err;

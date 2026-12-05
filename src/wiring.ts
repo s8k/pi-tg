@@ -3,7 +3,7 @@ import { compactTokenDetail } from "./mirror.ts";
 import type { PiModel, PiThinkingLevel } from "./thinking.ts";
 import type { TelegramState } from "./state.ts";
 import type { TgBlock } from "./rich-blocks.ts";
-import type { OutFile } from "./files.ts";
+import type { OutFile, UploadProgressEvent } from "./files.ts";
 
 // ── Local structural mirrors of pi 0.84.4 (keeps wiring.ts pi-free & testable) ──
 
@@ -59,9 +59,9 @@ export interface ClientLike {
   editRichMessage(chatId: number, messageId: number, rich: { blocks: TgBlock[] }, opts?: { replyMarkup?: unknown }): Promise<boolean>;
   sendRichMessageDraft(chatId: number, draftId: number, rich: { blocks: TgBlock[] }, canStop?: boolean, keepOnStop?: boolean): Promise<boolean>;
   /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
-  sendDocument?(chatId: number, file: OutFile, opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<{ message_id: number }>;
+  sendDocument?(chatId: number, file: OutFile, opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void }): Promise<{ message_id: number }>;
   /** Optional — present on the TelegramClient. Telegram requires 2..10 items per call. */
-  sendMediaGroup?(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<{ message_id: number }[]>;
+  sendMediaGroup?(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void }): Promise<{ message_id: number }[]>;
   /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
   sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
@@ -100,8 +100,12 @@ export function makeOut(client: ClientLike, state: TelegramState, persist: () =>
     async sendFileBatch(chatId, batch, opts) {
       if (batch.length === 0) return []; // degenerate — never a transport call
       if (!client.sendDocument || !client.sendMediaGroup) throw new Error("client does not support file uploads");
-      const fileOpts: { disableNotification: boolean; maxFileBytes?: number } = { disableNotification: opts?.disableNotification ?? false };
+      const fileOpts: { disableNotification: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void } = {
+        disableNotification: opts?.disableNotification ?? false,
+      };
       if (opts?.maxFileBytes !== undefined) fileOpts.maxFileBytes = opts.maxFileBytes;
+      if (opts?.replyToId !== undefined) fileOpts.replyToId = opts.replyToId;
+      if (opts?.onProgress !== undefined) fileOpts.onProgress = opts.onProgress;
       const sent = batch.length === 1
         ? [await client.sendDocument(chatId, batch[0]!, fileOpts)]
         : await client.sendMediaGroup(chatId, batch, fileOpts);

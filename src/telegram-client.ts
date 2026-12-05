@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { ReadableStream } from "node:stream/web";
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import type { TgBlock } from "./rich-blocks.ts";
-import type { OutFile } from "./files.ts";
+import type { OutFile, UploadProgressEvent } from "./files.ts";
 import { formatBytes } from "./files.ts";
 
 /** A staged file that cannot be sent (missing/unreadable/empty/not a file). Carries path + filename for per-file exclusion. */
@@ -81,6 +81,7 @@ export function buildMultipartStream(
   fields: Record<string, string>,
   fieldNames: string[],
   maxFileBytes?: number,
+  onProgress?: (ev: UploadProgressEvent) => void,
 ): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
   const boundary = `----pi-tg-${randomUUID()}`;
   const te = new TextEncoder();
@@ -134,12 +135,18 @@ export function buildMultipartStream(
   const contentType = `multipart/form-data; boundary=${boundary}`;
 
   const body = ReadableStream.from((async function* (): AsyncGenerator<Uint8Array> {
+    // Per-ATTEMPT byte progress: reset to 0 on every build() call so a 429
+    // retry restarts progress cleanly (never accumulating past the file size).
+    let batchBytesSent = 0;
     for (const part of fieldParts) {
       yield part.headerBytes;
       yield part.bodyBytes;
       yield CRLF;
     }
-    for (const fp of prepared) {
+    for (let i = 0; i < prepared.length; i++) {
+      const fp = prepared[i]!;
+      // file-start tick: the file begins at the batch's current byte count
+      onProgress?.({ fileIndex: i, filename: fp.file.filename, fileSize: fp.size, batchBytesSent });
       yield fp.headerBytes;
       const s = createReadStream(fp.file.path, { start: 0, end: fp.size - 1 });
       let received = 0;
@@ -147,6 +154,8 @@ export function buildMultipartStream(
         for await (const chunk of s) {
           received += chunk.length;
           yield chunk;
+          batchBytesSent += chunk.length;
+          onProgress?.({ fileIndex: i, filename: fp.file.filename, fileSize: fp.size, batchBytesSent });
         }
         if (received < fp.size) {
           throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
@@ -738,22 +747,34 @@ export class TelegramClient {
    * A pre-flight or mid-stream FileAccessError propagates directly (mirror
    * catches it and excludes the file per-file).
    */
-  async sendDocument(chatId: number, file: OutFile, opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<TgSentMessage> {
+  async sendDocument(
+    chatId: number,
+    file: OutFile,
+    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void },
+  ): Promise<TgSentMessage> {
     const fields: Record<string, string> = { chat_id: String(chatId) };
     if (opts?.disableNotification) fields.disable_notification = "true";
-    const result = await this.callMultipartStream("sendDocument", () => buildMultipartStream([file], fields, ["document"], opts?.maxFileBytes));
+    if (opts?.replyToId !== undefined) fields.reply_parameters = JSON.stringify({ message_id: opts.replyToId, allow_sending_without_reply: true });
+    const result = await this.callMultipartStream("sendDocument", () =>
+      buildMultipartStream([file], fields, ["document"], opts?.maxFileBytes, opts?.onProgress),
+    );
     return result as TgSentMessage;
   }
 
   /** Send 2..10 unmodified documents as a media group (streamed from disk). */
-  async sendMediaGroup(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<TgSentMessage[]> {
+  async sendMediaGroup(
+    chatId: number,
+    files: OutFile[],
+    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void },
+  ): Promise<TgSentMessage[]> {
     const fields: Record<string, string> = {
       chat_id: String(chatId),
       media: JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
     };
     if (opts?.disableNotification) fields.disable_notification = "true";
+    if (opts?.replyToId !== undefined) fields.reply_parameters = JSON.stringify({ message_id: opts.replyToId, allow_sending_without_reply: true });
     const result = await this.callMultipartStream("sendMediaGroup", () =>
-      buildMultipartStream(files, fields, files.map((_, i) => `f${i}`), opts?.maxFileBytes),
+      buildMultipartStream(files, fields, files.map((_, i) => `f${i}`), opts?.maxFileBytes, opts?.onProgress),
     );
     return result as TgSentMessage[];
   }

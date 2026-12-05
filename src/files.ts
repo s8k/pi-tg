@@ -76,6 +76,70 @@ export function formatBytes(n: number): string {
   return `${n} B`;
 }
 
+// ─────────────────────── upload progress (m3) ───────────────────────
+
+/**
+ * One chunk-level byte-progress tick from a multipart upload attempt
+ * (buildMultipartStream → Out.sendFileBatch → Mirror.deliverFiles). Emitted
+ * before each file's bytes AND after every yielded chunk; `batchBytesSent`
+ * counts the file payload bytes yielded so far in THIS attempt (excludes
+ * multipart headers) and RESETS to 0 on every build() call — a 429 retry
+ * restarts progress cleanly from 0 instead of double-counting.
+ */
+export interface UploadProgressEvent {
+  /** 0-based index of the file currently streaming within the batch. */
+  fileIndex: number;
+  /** Display filename of the file currently streaming. */
+  filename: string;
+  /** Refreshed byte size of the file currently streaming. */
+  fileSize: number;
+  /** Total file payload bytes yielded so far in THIS batch attempt (excludes multipart headers). */
+  batchBytesSent: number;
+}
+
+/** The rendered pieces of one upload progress draft update (2- or 3-line card). */
+export interface UploadProgressParts {
+  headerLine: string; // "📤 Sending video_clip.mp4" | "📤 Sending 2 of 10 files"
+  bar: string; // "[ ￭￭￭･･･････ ]" — 10 slots, inline code
+  sizePair: string; // "12.4 / 44.4 MB" — both numbers share the TOTAL's unit
+  /** "Current: video_clip.mp4 (5.5 MB)" when totalFiles > 1; omitted for a single file. */
+  currentLine?: string;
+}
+
+/**
+ * Format one upload progress update. Both byte numbers share the unit of
+ * `totalBytes` (MB ≥ 1 MiB, KB ≥ 1 KiB — each with 1 decimal — else plain
+ * integer B); the 10-slot bar (`￭` filled, `･` empty) clamps to 0..10.
+ */
+export function formatUploadProgressParts(input: {
+  currentFileNumber: number;
+  totalFiles: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  filename: string;
+  fileSize: number;
+}): UploadProgressParts {
+  const totalFiles = Math.max(1, Math.round(input.totalFiles));
+  const currentFileNumber = Math.min(totalFiles, Math.max(1, Math.round(input.currentFileNumber)));
+  const uploaded = Math.min(input.totalBytes, Math.max(0, input.uploadedBytes));
+  const filled =
+    input.totalBytes > 0 ? Math.min(10, Math.max(0, Math.round((uploaded / input.totalBytes) * 10))) : 0;
+  const bar = `[ ${"\uFFED".repeat(filled)}${"\uFF65".repeat(10 - filled)} ]`;
+  let sizePair: string;
+  if (input.totalBytes >= 1024 * 1024) {
+    sizePair = `${(uploaded / (1024 * 1024)).toFixed(1)} / ${(input.totalBytes / (1024 * 1024)).toFixed(1)} MB`;
+  } else if (input.totalBytes >= 1024) {
+    sizePair = `${(uploaded / 1024).toFixed(1)} / ${(input.totalBytes / 1024).toFixed(1)} KB`;
+  } else {
+    sizePair = `${Math.round(uploaded)} / ${Math.round(input.totalBytes)} B`;
+  }
+  const headerLine =
+    totalFiles === 1 ? `📤 Sending ${input.filename}` : `📤 Sending ${currentFileNumber} of ${totalFiles} files`;
+  return totalFiles > 1
+    ? { headerLine, bar, sizePair, currentLine: `Current: ${input.filename} (${formatBytes(input.fileSize)})` }
+    : { headerLine, bar, sizePair };
+}
+
 const MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",

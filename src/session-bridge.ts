@@ -15,7 +15,7 @@ import { mergeCommands, dispatchFor, actionForDecision, PICKER_BUTTON } from "./
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import type { OutFile, SavedAttachment } from "./files.ts";
+import type { OutFile, SavedAttachment, UploadProgressEvent } from "./files.ts";
 import type { InboundMediaItem } from "./inbound-media.ts";
 
 /** An image part of a user prompt (text + images sent together to Pi). */
@@ -160,7 +160,7 @@ export interface Out {
    * is provided the transport re-checks the cap per attempt (a file that grew
    * past it since preflight throws FileAccessError — never streams it).
    */
-  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number }): Promise<number[]>;
+  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void }): Promise<number[]>;
   /** Short-lived chat-action heartbeat ("upload_document") — a no-op when unsupported. */
   sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
