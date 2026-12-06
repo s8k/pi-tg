@@ -904,7 +904,7 @@ test("upload progress message: 12 files — 3-line card, coalesced editRich, imm
   h.advance(1500);
   await tick();
   assert.equal(uploadRichSends(h).length, 1);
-  assert.equal(uploadRichSends(h)[0]!.text, "📤 Sending 1 of 12 files\n[･･････････] 0% (0 / 192 B)\nCurrent: f0.png (16 B)");
+  assert.equal(uploadRichSends(h)[0]!.text, "📤 Sending 1 of 12 files\nCurrent: f0.png (16 B)\n[･･････････] 0% (0 / 192 B)");
   const batch1MsgId = uploadRichSends(h)[0]!.messageId!;
 
   // 20 rapid progress events coalesce into ONE throttled editRich at +1.5 s
@@ -915,7 +915,7 @@ test("upload progress message: 12 files — 3-line card, coalesced editRich, imm
   h.advance(1500);
   await tick();
   assert.equal(uploadRichEdits(h).length, 1, "one coalesced editRich after 1.5 s");
-  assert.equal(uploadRichEdits(h)[0]!.text, "📤 Sending 3 of 12 files\n[￭￭￭￭￭￭￭￭･･] 83% (160 / 192 B)\nCurrent: f2.png (16 B)");
+  assert.equal(uploadRichEdits(h)[0]!.text, "📤 Sending 3 of 12 files\nCurrent: f2.png (16 B)\n[￭￭￭￭￭￭￭￭･･] 83% (160 / 192 B)");
 
   // Batch 1 completes → deleted IMMEDIATELY (no 100% hold mid-upload), Batch 2 starts its own 1.5 s show timer
   gates[0]!.release();
@@ -936,7 +936,7 @@ test("upload progress message: 12 files — 3-line card, coalesced editRich, imm
   await endP;
   await tick();
   assert.equal(uploadRichEdits(h).at(-1)!.messageId, batch2MsgId);
-  assert.equal(uploadRichEdits(h).at(-1)!.text, "📤 Sending 12 of 12 files\n[￭￭￭￭￭￭￭￭￭￭] 100% (192 / 192 B)\nCurrent: f11.png (16 B)");
+  assert.equal(uploadRichEdits(h).at(-1)!.text, "📤 Sending 12 of 12 files\nCurrent: f11.png (16 B)\n[￭￭￭￭￭￭￭￭￭￭] 100% (192 / 192 B)");
   assert.equal(deleteCalls(h).length, 1, "final progress message held for 1.5 s");
 
   h.advance(1500);
@@ -1009,7 +1009,7 @@ test("upload progress message: mid-batch FileAccessError shrinks 2 → 1 in plac
   h.advance(1500);
   await tick();
   assert.equal(uploadRichSends(h).length, 1);
-  assert.equal(uploadRichSends(h)[0]!.text, "📤 Sending 1 of 2 files\n[･･････････] 0% (0.0 / 10.0 MB)\nCurrent: bad.bin (4 MB)");
+  assert.equal(uploadRichSends(h)[0]!.text, "📤 Sending 1 of 2 files\nCurrent: bad.bin (4 MB)\n[･･････････] 0% (0.0 / 10.0 MB)");
   const msgId = uploadRichSends(h)[0]!.messageId!;
 
   // Attempt 0 fails with FileAccessError → attempt 1 (survivor good.bin) edits SAME message to 2-line card
@@ -1175,6 +1175,50 @@ test("replyToId: minimal turn with text → replies to the single minimal messag
   const rich = richCalls(h);
   assert.equal(rich.length, 1);
   assert.equal(filesCalls(h)[0]!.opts?.replyToId, rich[0]!.messageId);
+});
+
+test("upload progress message: inline ⏹ Cancel button + cancelUpload() aborts stream, skips remaining batches, deletes card", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 1500 });
+  const m = new Mirror(h.deps);
+  let capturedSignal: AbortSignal | undefined;
+  let batchCallsCount = 0;
+  h.out.onSendFileBatch = async (_chatId, _batch, opts) => {
+    batchCallsCount++;
+    capturedSignal = opts?.signal;
+    await new Promise<void>((_resolve, reject) => {
+      if (opts?.signal?.aborted) { reject(new DOMException("Aborted", "AbortError")); return; }
+      opts?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    });
+  };
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  // 12 files → 2 batches (10 + 2)
+  for (let i = 0; i < 12; i++) m.stageFile(file(`c${i}.png`, 16), `/proj/c${i}.png`);
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  await tick();
+
+  assert.equal(m.isUploading(), true);
+  h.advance(1500);
+  await tick();
+  const sends = uploadRichSends(h);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0]!.opts?.replyMarkup, { inline_keyboard: [[{ text: "⏹ Cancel", callback_data: "uc" }]] });
+  const msgId = sends[0]!.messageId!;
+
+  // Cancel mid-upload: aborts signal, skips batch 2, deletes progress message, posts NO ⚠️ warnings
+  assert.equal(m.cancelUpload(), true);
+  assert.equal(m.cancelUpload(), false, "second cancel is a no-op");
+  assert.equal(capturedSignal?.aborted, true, "AbortSignal fired on in-flight sendFileBatch");
+  await endP;
+  await tick();
+  assert.equal(m.isUploading(), false);
+  assert.equal(batchCallsCount, 1, "batch 2 was never started");
+  assert.equal(deleteCalls(h).length, 1, "temporary progress message deleted immediately");
+  assert.equal(deleteCalls(h)[0]!.messageId, msgId);
+  assert.ok(!h.out.calls.some((c) => c.kind === "send" && (c.text ?? "").includes("⚠️")), "no ⚠️ exclusion warnings on user cancel");
 });
 
 // Clean up the temp dir — 1 file per test run would accumulate ~150 MB otherwise.

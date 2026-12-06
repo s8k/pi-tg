@@ -71,6 +71,7 @@
  * instead of the m1/m2 split (see finalize).
  */
 import type { Out } from "./session-bridge.ts";
+import { CB } from "./router.ts";
 import type { TelegramState } from "./state.ts";
 import type { OutputLevel, TelegramConfig } from "./config.ts";
 import { RICH_CAP, DRAFT_TAIL_CAP, escapeHtml, toolArgsJson, extractWhy, chunkText, type ToolState } from "./markdown.ts";
@@ -275,8 +276,9 @@ export function mirrorBlocks(log: LogBlock[], opts: { tail?: string; bottom: Bot
  */
 export function uploadProgressBlocks(input: Parameters<typeof formatUploadProgressParts>[0]): TgBlock[] {
   const parts = formatUploadProgressParts(input);
-  const text: TgRichText = [parts.headerLine, "\n", { type: "code", text: parts.bar }, ` ${parts.sizePair}`];
+  const text: TgRichText = [parts.headerLine];
   if (parts.currentLine !== undefined) text.push("\n", parts.currentLine);
+  text.push("\n", { type: "code", text: parts.bar }, ` ${parts.sizePair}`);
   return [{ type: "paragraph", text }];
 }
 
@@ -616,6 +618,7 @@ export class Mirror {
   private uploadLatestKey: string | undefined; // plain-text key for no-change dedupe
   private uploadRenderedKey: string | undefined; // last text sent/edited on uploadMsgId
   private uploadPending = false; // an update arrived while sendRich/editRich was in flight
+  private uploadAbort: AbortController | undefined; // cancels in-flight m3 HTTP upload + remaining batches
 
   constructor(deps: MirrorDeps) {
     this.deps = deps;
@@ -1315,6 +1318,8 @@ export class Mirror {
     let notified = false;
     if (batches.length > 0) this.armUploadHeartbeat(chatId);
     const showProgress = this.deps.cfg.level !== "mute" && this.deps.getChatId() !== undefined;
+    const ac = new AbortController();
+    if (batches.length > 0) this.uploadAbort = ac;
     let completedFiles = 0;
     let completedBytes = 0;
     if (batches.length > 0 && showProgress) {
@@ -1324,6 +1329,7 @@ export class Mirror {
     }
     try {
       for (let b = 0; b < batches.length; b++) {
+        if (ac.signal.aborted) break;
         const current = [...batches[b]!];
         const isLastBatch = b === batches.length - 1;
         // silent (mid-steer flush): every batch AND every ⚠️ exclusion notice
@@ -1331,7 +1337,7 @@ export class Mirror {
         const disableNotification = opts?.silent === true ? true : !isLastBatch;
         let attempt = 0;
         for (;;) {
-          if (current.length === 0) break;
+          if (ac.signal.aborted || current.length === 0) break;
           // Live GLOBAL totals for the progress message — recomputed per ATTEMPT
           // ("N of M" counts delivered + remaining files across ALL batches; a
           // FileAccessError splice shrinks M automatically, turning the 3-line
@@ -1402,8 +1408,10 @@ export class Mirror {
               maxFileBytes: this.deps.cfg.maxFileBytes,
               ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
               ...(onProgress !== undefined ? { onProgress } : {}),
+              signal: ac.signal,
             });
             await this.parkUploadProgress();
+            if (ac.signal.aborted) break;
             if (!disableNotification) notified = true;
             completedFiles += current.length;
             completedBytes += currentBytes;
@@ -1414,7 +1422,8 @@ export class Mirror {
             if (msgId !== undefined) {
               if (isLastBatch) {
                 // Final batch landed: snap the visible progress card to 100%
-                // and remove it after streamEditMs (1.5 s default).
+                // (omitting replyMarkup removes the ⏹ Cancel button) and
+                // remove it after streamEditMs (1.5 s default).
                 const last = current[current.length - 1]!;
                 const doneBlocks = uploadProgressBlocks({
                   currentFileNumber: totalFiles,
@@ -1424,9 +1433,7 @@ export class Mirror {
                   filename: last.filename,
                   fileSize: last.size,
                 });
-                if (blocksToPlainText(doneBlocks) !== renderedKey) {
-                  await this.deps.out.editRich(chatId, msgId, doneBlocks).catch(() => {});
-                }
+                await this.deps.out.editRich(chatId, msgId, doneBlocks).catch(() => {});
                 this.deps.setTimer(() => {
                   void this.deps.out.delete(chatId, msgId).catch(() => {});
                 }, this.deps.cfg.streamEditMs);
@@ -1439,6 +1446,7 @@ export class Mirror {
             break;
           } catch (err) {
             await this.parkUploadProgress();
+            if (ac.signal.aborted) break;
             if (err instanceof FileAccessError) {
               const idx = current.findIndex((f) => f.path === err.filePath);
               if (idx >= 0) {
@@ -1463,11 +1471,12 @@ export class Mirror {
               break;
             }
             const retryAfter = err instanceof TgError ? err.retryAfter : undefined;
-            await this.sleep(Math.max(RETRY_BACKOFF_MS[attempt - 1]!, retryAfter != null ? retryAfter * 1000 : 0));
+            await this.sleep(Math.max(RETRY_BACKOFF_MS[attempt - 1]!, retryAfter != null ? retryAfter * 1000 : 0), ac.signal);
           }
         }
       }
     } finally {
+      if (this.uploadAbort === ac) this.uploadAbort = undefined;
       this.clearUploadHeartbeat();
       await this.parkUploadProgress();
       await this.deleteUploadProgressNow();
@@ -1475,6 +1484,7 @@ export class Mirror {
       this.uploadLatestKey = undefined;
       this.uploadChatId = undefined;
     }
+    if (ac.signal.aborted) return;
     for (let i = 0; i < excluded.length; i++) {
       const { filename, reason } = excluded[i]!;
       await this.deps.out.send(chatId, `⚠️ ${filename}: ${reason}`, {
@@ -1485,6 +1495,24 @@ export class Mirror {
   }
 
   // ─────────────── temporary upload progress message (📤 Sending …) ───────────────
+
+  /** True while an m3 file upload batch is actively running. */
+  isUploading(): boolean {
+    return this.uploadAbort !== undefined && !this.uploadAbort.signal.aborted;
+  }
+
+  /**
+   * Cancel an in-flight m3 upload (inline ⏹ Cancel button or /stop while Pi
+   * is idle). Aborts the active HTTP stream, skips remaining batches, and lets
+   * deliverFiles delete the progress message cleanly. Returns true iff an
+   * active upload was cancelled.
+   */
+  cancelUpload(): boolean {
+    const ac = this.uploadAbort;
+    if (!ac || ac.signal.aborted) return false;
+    ac.abort();
+    return true;
+  }
 
   /**
    * Retained as a no-op for bridge wiring compatibility: upload progress uses
@@ -1517,16 +1545,17 @@ export class Mirror {
           const key = this.uploadLatestKey;
           const chatId = this.uploadChatId;
           if (latest === undefined || key === undefined || chatId === undefined) break;
+          const replyMarkup = { inline_keyboard: [[{ text: "⏹ Cancel", callback_data: CB.UPLOAD_CANCEL }]] };
           try {
             if (this.uploadMsgId === undefined) {
-              const id = await this.deps.out.sendRich(chatId, latest, { disableNotification: true });
+              const id = await this.deps.out.sendRich(chatId, latest, { disableNotification: true, replyMarkup });
               if (id !== undefined) {
                 this.uploadMsgId = id;
                 this.uploadRenderedKey = key;
               }
             } else {
               if (key === this.uploadRenderedKey) continue;
-              await this.deps.out.editRich(chatId, this.uploadMsgId, latest);
+              await this.deps.out.editRich(chatId, this.uploadMsgId, latest, { replyMarkup });
               this.uploadRenderedKey = key;
             }
             if (!this.uploadActive) break;
@@ -1679,8 +1708,20 @@ export class Mirror {
     throw lastErr;
   }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => this.deps.setTimer(() => resolve(), ms));
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const id = this.deps.setTimer(done, ms);
+      const onAbort = (): void => {
+        this.deps.clearTimer(id);
+        resolve();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   // ─────────────────────────── content builders ───────────────────────────

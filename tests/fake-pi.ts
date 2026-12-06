@@ -114,7 +114,7 @@ export interface FakeOutCall {
   blocks?: TgBlock[];
   files?: OutFile[];
   action?: "upload_document";
-  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean; maxFileBytes?: number; onProgress?: (ev: UploadProgressEvent) => void };
+  opts?: { parseMode?: "HTML" | null; replyToId?: number; replyMarkup?: unknown; disableNotification?: boolean; maxFileBytes?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal };
   draftId?: number;
   canStop?: boolean;
   keepOnStop?: boolean;
@@ -140,7 +140,7 @@ export class FakeOut {
    * counter / failure script / call recording) — Mirror tests use it to gate
    * uploads and drive opts?.onProgress(...) deterministically.
    */
-  onSendFileBatch?: (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void }) => Promise<void> | void;
+  onSendFileBatch?: (chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal }) => Promise<void> | void;
 
   send = async (chatId: number, text: string, opts?: FakeOutCall["opts"]): Promise<number | undefined> => {
     if (this.sendFailsWith) throw this.sendFailsWith;
@@ -175,7 +175,7 @@ export class FakeOut {
   sendFileBatch = async (
     chatId: number,
     batch: OutFile[],
-    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void },
+    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal },
   ): Promise<number[]> => {
     await this.onSendFileBatch?.(chatId, batch, opts);
     const attempt = this.sendFileBatchAttempts++;

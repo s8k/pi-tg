@@ -572,3 +572,48 @@ test("isPreflightInFlight(): true between dispatch-now and agent_start, false af
   bridge.onAgentSettled(); // the settle that ends the preflight window
   assert.equal(bridge.isPreflightInFlight(), false);
 });
+
+test("uploadCancel button & /stop while idle + uploading cancel the upload; /stop while busy aborts Pi as usual", async () => {
+  const s = setup();
+  let uploading = true;
+  let cancelCalls = 0;
+  s.deps.onCancelUpload = () => {
+    cancelCalls++;
+    if (!uploading) return false;
+    uploading = false;
+    return true;
+  };
+  const bridge = new SessionBridge(s.deps);
+
+  // 1. Inline ⏹ Cancel button while uploading → cancels upload & replies
+  await bridge.dispatch({ kind: "uploadCancel", chatId: 7 });
+  assert.equal(cancelCalls, 1);
+  assert.equal(lastSend(s.out), "⏹️ Upload cancelled.");
+
+  // 2. Stale inline button after upload finished → silent no-op
+  const sendsBefore = s.out.calls.length;
+  await bridge.dispatch({ kind: "uploadCancel", chatId: 7 });
+  assert.equal(s.out.calls.length, sendsBefore, "stale cancel button is silent");
+
+  // 3. /stop while idle + uploading → cancels upload
+  uploading = true;
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(lastSend(s.out), "⏹️ Upload cancelled.");
+  assert.equal(s.pi.abortCalls, 0);
+
+  // 4. /stop while idle + NOT uploading → normal "Nothing to stop"
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(lastSend(s.out), "Nothing to stop — session is idle.");
+
+  // 5. /stop while Pi is busy AND an upload is active → 1st /stop cancels ONLY
+  // the upload (Run 2 stays alive); 2nd /stop stops the busy run as usual
+  uploading = true;
+  s.pi.opts.busy = true;
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(s.pi.abortCalls, 0, "1st /stop cancels the upload without aborting Run 2");
+  assert.equal(lastSend(s.out), "⏹️ Upload cancelled.");
+
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  assert.equal(s.pi.abortCalls, 1, "2nd /stop aborts the busy run");
+  assert.equal(lastSend(s.out), "⏹️ Stopping…");
+});

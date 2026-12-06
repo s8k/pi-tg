@@ -82,6 +82,7 @@ export function buildMultipartStream(
   fieldNames: string[],
   maxFileBytes?: number,
   onProgress?: (ev: UploadProgressEvent) => void,
+  signal?: AbortSignal,
 ): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
   const boundary = `----pi-tg-${randomUUID()}`;
   const te = new TextEncoder();
@@ -164,16 +165,18 @@ export function buildMultipartStream(
       let received = 0;
       try {
         for await (const chunk of s) {
+          if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
           received += chunk.length;
           yield chunk;
           batchBytesSent += chunk.length;
           reportProgress({ fileIndex: i, filename: fp.file.filename, fileSize: fp.size, batchBytesSent });
         }
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
         if (received < fp.size) {
           throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
         }
       } catch (err) {
-        if (err instanceof FileAccessError) throw err;
+        if (signal?.aborted || err instanceof FileAccessError) throw err;
         throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");
       } finally {
         s.destroy();
@@ -682,11 +685,16 @@ export class TelegramClient {
    * 429 → sleep retry_after & retry (max 3). A pre-flight or mid-stream
    * FileAccessError is rethrown DIRECTLY (never wrapped in TgNetworkError).
    */
-  private async callMultipartStream(method: string, build: () => { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number }): Promise<unknown> {
+  private async callMultipartStream(
+    method: string,
+    build: () => { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number },
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     const url = `https://api.telegram.org/bot${this.token}/${method}`;
     const max429 = NO_429_RETRY.has(method) ? 0 : MAX_429_RETRIES;
     let attempt = 0;
     for (;;) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
       const { body, contentType, contentLength } = build();
       let res: Response;
       try {
@@ -695,8 +703,10 @@ export class TelegramClient {
           headers: { "content-type": contentType, "content-length": String(contentLength) } as Record<string, string>,
           body,
           duplex: "half",
+          ...(signal ? { signal } : {}),
         } as RequestInit);
       } catch (err) {
+        if (signal?.aborted) throw err;
         if (err instanceof FileAccessError) throw err;
         // Walk the .cause chain (bounded, cycle-guard) — Undici may wrap the
         // failure a level or two deep; the preflight/mid-stream failure must
@@ -775,13 +785,15 @@ export class TelegramClient {
   async sendDocument(
     chatId: number,
     file: OutFile,
-    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void },
+    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal },
   ): Promise<TgSentMessage> {
     const fields: Record<string, string> = { chat_id: String(chatId) };
     if (opts?.disableNotification) fields.disable_notification = "true";
     if (opts?.replyToId !== undefined) fields.reply_parameters = JSON.stringify({ message_id: opts.replyToId, allow_sending_without_reply: true });
-    const result = await this.callMultipartStream("sendDocument", () =>
-      buildMultipartStream([file], fields, ["document"], opts?.maxFileBytes, opts?.onProgress),
+    const result = await this.callMultipartStream(
+      "sendDocument",
+      () => buildMultipartStream([file], fields, ["document"], opts?.maxFileBytes, opts?.onProgress, opts?.signal),
+      opts?.signal,
     );
     return result as TgSentMessage;
   }
@@ -790,7 +802,7 @@ export class TelegramClient {
   async sendMediaGroup(
     chatId: number,
     files: OutFile[],
-    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void },
+    opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal },
   ): Promise<TgSentMessage[]> {
     const fields: Record<string, string> = {
       chat_id: String(chatId),
@@ -798,8 +810,10 @@ export class TelegramClient {
     };
     if (opts?.disableNotification) fields.disable_notification = "true";
     if (opts?.replyToId !== undefined) fields.reply_parameters = JSON.stringify({ message_id: opts.replyToId, allow_sending_without_reply: true });
-    const result = await this.callMultipartStream("sendMediaGroup", () =>
-      buildMultipartStream(files, fields, files.map((_, i) => `f${i}`), opts?.maxFileBytes, opts?.onProgress),
+    const result = await this.callMultipartStream(
+      "sendMediaGroup",
+      () => buildMultipartStream(files, fields, files.map((_, i) => `f${i}`), opts?.maxFileBytes, opts?.onProgress, opts?.signal),
+      opts?.signal,
     );
     return result as TgSentMessage[];
   }

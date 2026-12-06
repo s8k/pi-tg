@@ -2,7 +2,7 @@ import type { TgAction } from "./router.ts";
 
 // NB: "stop" is NOT plain — the native Stop carries the stopped draft's id
 // (draftId) so the mirror can arm its can_stop=false reset packet.
-const PLAIN = new Set(["start", "help", "new", "sessions", "modelList", "thinkingList", "status", "level_mute", "level_minimal", "level_full", "reload", "killAsk"]);
+const PLAIN = new Set(["start", "help", "new", "sessions", "modelList", "thinkingList", "status", "level_mute", "level_minimal", "level_full", "reload", "killAsk", "uploadCancel"]);
 /** Single-token kinds (inline picker): the token is validated on parse. */
 const TOKEN = new Set(["cmdTerminal"]);
 const INDEX = new Set(["sessionActivate", "modelSet", "thinkingSet"]);

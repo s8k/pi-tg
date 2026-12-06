@@ -5,6 +5,7 @@ import type { InboundMediaItem } from "./inbound-media.ts";
 /** Compact callback_data builders — every value ≤ 64 bytes (Telegram limit). */
 export const CB = {
   STOP: "stop",
+  UPLOAD_CANCEL: "uc",
   session: (i: number) => `s:${i}`,
   model: (i: number) => `m:${i}`,
   thinking: (i: number) => `t:${i}`,
@@ -32,6 +33,7 @@ export type TgAction =
   | { kind: "thinkingSet"; chatId: number; index: number }
   | { kind: "status"; chatId: number }
   | { kind: "stop"; chatId: number; draftId?: number } // draftId set for the native Stop (stopped_message_generation): the stopped draft's id
+  | { kind: "uploadCancel"; chatId: number }
   | { kind: "level_mute"; chatId: number }
   | { kind: "level_minimal"; chatId: number }
   | { kind: "level_full"; chatId: number }
@@ -144,6 +146,7 @@ export function route(
     }
     const d = cb.data ?? "";
     if (d === CB.STOP) return { kind: "stop", chatId };
+    if (d === CB.UPLOAD_CANCEL) return { kind: "uploadCancel", chatId };
     if (d.startsWith("s:")) return { kind: "sessionActivate", chatId, index: Number(d.slice(2)) };
     if (d.startsWith("m:")) return { kind: "modelSet", chatId, index: Number(d.slice(2)) };
     if (d.startsWith("t:")) return { kind: "thinkingSet", chatId, index: Number(d.slice(2)) };

@@ -160,7 +160,7 @@ export interface Out {
    * is provided the transport re-checks the cap per attempt (a file that grew
    * past it since preflight throws FileAccessError — never streams it).
    */
-  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void }): Promise<number[]>;
+  sendFileBatch(chatId: number, batch: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal }): Promise<number[]>;
   /** Short-lived chat-action heartbeat ("upload_document") — a no-op when unsupported. */
   sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
@@ -229,6 +229,11 @@ export interface BridgeDeps {
    * currentMirror.reRaiseUploadDraft(); a no-op when no upload is active.
    */
   onQueuedAckSent?: () => void;
+  /**
+   * Cancel an in-flight m3 file upload (inline ⏹ Cancel button or /stop while
+   * Pi is idle). Returns true if an active upload was aborted, false otherwise.
+   */
+  onCancelUpload?: () => boolean;
 }
 
 export function timeAgo(ms: number, now = Date.now()): string {
@@ -1114,6 +1119,12 @@ export class SessionBridge {
       case "status":
         await out.sendRich(action.chatId, await this.statusBlocks()); // no picker button — it lives on the /help card only
         return;
+      case "uploadCancel": {
+        if (this.deps.onCancelUpload?.()) {
+          await out.send(action.chatId, "⏹️ Upload cancelled.");
+        }
+        return;
+      }
       case "stop": {
         const compacting = this.compactState;
         if (compacting) {
@@ -1130,6 +1141,10 @@ export class SessionBridge {
               .sendDraft(compacting.chatId, compacting.draftId, mdToBlocks("⏹️ Stopping…"), false /* the draft is about to be stamped (finishCompact) */)
               .catch(() => {});
           return; // the final "⚠️ Compaction cancelled" comes via finishCompact
+        }
+        if (action.draftId === undefined && this.deps.onCancelUpload?.()) {
+          await out.send(action.chatId, "⏹️ Upload cancelled.");
+          return;
         }
         if (pi.isIdle() && !this.startingRun && this.pendingPrompts.length > 0) {
           this.pendingPrompts = [];

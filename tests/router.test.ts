@@ -422,3 +422,12 @@ test("media: non-owner → notAuthorized; bot sender → ignore", () => {
     item: { messageId: 50, fileId: "only", mediaKind: "photo" },
   });
 });
+
+test("callback_query: CB.UPLOAD_CANCEL routes to uploadCancel for owner only", () => {
+  const cbUpdate = (fromId: number) => ({
+    update_id: 99,
+    callback_query: { id: "q1", from: { id: fromId, is_bot: false, first_name: "U" }, data: CB.UPLOAD_CANCEL, message: { message_id: 10, date: 1, chat: { id: 7, type: "private" as const } } },
+  });
+  assert.deepEqual(route(cbUpdate(5), 5), { kind: "uploadCancel", chatId: 7 });
+  assert.deepEqual(route(cbUpdate(99), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+});

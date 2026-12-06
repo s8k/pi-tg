@@ -230,6 +230,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // every plain control send that could dismiss the ephemeral 📤 draft.
       isFinalizing: () => currentMirror?.isFinalizing() ?? false,
       onQueuedAckSent: () => safeCall(() => currentMirror?.reRaiseUploadDraft()),
+      onCancelUpload: () => currentMirror?.cancelUpload() ?? false,
       // Inbound media: pre-check the size (Telegram's 20 MB bot download
       // cap), resolve the file_id to a path, download the bytes, and persist
       // the file (mode 0600) — the bridge turns the path/mimeType/base64 into
@@ -395,22 +396,35 @@ export default function piTelegram(pi: ExtensionAPI): void {
       await mediaCollector?.push(action.chatId, action.item);
       return;
     }
+    if (action.kind === "uploadCancel") {
+      // Cancel an in-flight upload immediately — bypasses Pi's command queue so
+      // it works even while Run 2 is actively streaming.
+      await bridge.dispatch(action);
+      return;
+    }
     if (action.kind === "stop") {
       // /stop ALWAYS discards the pending media batch — it must never be
       // flushed/dispatched right before the stop. Then: if the bridge has
       // anything to stop (active run, preflight, manual compaction, queued
-      // prompts) the stop FORWARDS to the bridge — a queued prompt or an
-      // active run must not be left behind. Only an idle bridge with nothing
-      // queued gets the early "Cleared" reply.
+      // prompts, or an active m3 upload) the stop FORWARDS to the bridge — a
+      // queued prompt, active run, or active upload must not be left behind.
+      // Only an idle bridge with nothing queued gets the early "Cleared" reply.
       const clearedMedia = mediaCollector?.clearChat(action.chatId) ?? false;
       const bridgeHasWork =
         !piAdapter?.isIdle() ||
         bridge.isCompacting() ||
         bridge.hasPendingPrompts() ||
-        bridge.isPreflightInFlight();
+        bridge.isPreflightInFlight() ||
+        (currentMirror?.isUploading() ?? false);
       if (!bridgeHasWork && clearedMedia) {
         await out.send(action.chatId, "⏹️ Cleared queued message(s).");
         safeCall(() => currentMirror?.reRaiseUploadDraft()); // the plain send may have dismissed the 📤 draft
+        return;
+      }
+      if (action.draftId === undefined && currentMirror?.isUploading()) {
+        // Cancel the active upload immediately without going through Pi's queue
+        // (and without stopping a concurrent Run 2 — a second /stop stops Run 2).
+        await bridge.dispatch(action);
         return;
       }
       // Otherwise the stop falls through to the common path (encodeInternal →

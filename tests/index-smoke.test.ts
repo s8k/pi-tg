@@ -1976,10 +1976,9 @@ test("smoke: /stop while idle with BOTH a pending batch and a dispatched-during-
   ]);
   await sleep(200); // inside the window
 
-  // /stop arrives — the bridge HAS work ("hello again" is in preflight), so
-  // the stop forwards to the bridge: the preflight is aborted, and the batch
-  // was already cleared by index.ts —
-  // wait for the poller to re-enter (batch 4 hangs) before resolving the /stop update
+  // 1st /stop arrives while m3 is still uploading — clears the pending media
+  // batch AND cancels ONLY the in-flight upload (leaving "hello again"'s
+  // preflight alive). A 2nd /stop then aborts the preflight.
   await waitFor(() => wire.getUpdatesCount() >= 4, "the poller re-entered after the album item");
   wire.resolveLongPoll([
     {
@@ -1988,8 +1987,20 @@ test("smoke: /stop while idle with BOTH a pending batch and a dispatched-during-
     },
   ]);
   await waitFor(
+    () => calls.some((c) => c.method === "sendMessage" && (c.body as { text?: string }).text === "⏹️ Upload cancelled."),
+    "1st /stop cancels the active upload first",
+    5000,
+  );
+  await waitFor(() => wire.getUpdatesCount() >= 5, "the poller re-entered after 1st /stop");
+  wire.resolveLongPoll([
+    {
+      update_id: 5,
+      message: { message_id: 303, date: 1, chat: { id: 42, type: "private" }, from: { id: 123456, is_bot: false, first_name: "O" }, text: "/stop" },
+    },
+  ]);
+  await waitFor(
     () => calls.some((c) => c.method === "sendMessage" && (c.body as { text?: string }).text === "⏹️ Stopping…"),
-    "the bridge stop reply lands (preflight aborted)",
+    "2nd /stop aborts the preflight run",
     5000,
   );
   // let m3 finish — the cleared batch must NOT dispatch. Wait past the
