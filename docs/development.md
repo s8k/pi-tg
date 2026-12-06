@@ -54,7 +54,7 @@ node --test tests/router.test.ts   # single test file
     LAST chunk (fallback `m1`), so the upload threads under the answer.
   - While `m3` uploads, an ephemeral **upload progress draft** (`📤 Sending …`)
     streams on its own cadence: a 2-line card for a single file
-    (`📤 Sending <file>` / `[ ￭￭￭￭･･････ ] 1.2 / 5.5 MB`), a 3-line card for
+    (`📤 Sending <file>` / `[ ￭￭････････ ] 1.2 / 5.5 MB`), a 3-line card for
     multi-file batches (`📤 Sending N of M files` + `Current: <file> (<size>)`).
     Progress ticks are throttled by `streamEditMs` (latest state wins), a
     `draftHeartbeatMs` keepalive keeps slow uploads inside Telegram's ~30 s

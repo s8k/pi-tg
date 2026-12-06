@@ -456,6 +456,48 @@ test("mid-steer flush while Run 1's finalize chain is in flight: Run 2's pre-ste
   assert.equal(fileCall!.opts?.disableNotification, true, "the mid-steer flush is silent");
 });
 
+test("mute level switched mid-upload: a mid-steer flush posts NOTHING into the muted chat (matches finalize's mute skip)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 }); // starts FULL
+  const m = new Mirror(h.deps);
+  m.onAgentStart();
+  await tick();
+  m.onAssistantStart(userMsg("initial"));
+  m.onAssistantUpdate(textMsg("working on it"));
+  m.stageFile(file("r1.bin", 1024), "/proj/r1.bin"); // staged while FULL
+  let releaseUpload!: () => void;
+  const uploadGate = new Promise<void>((r) => { releaseUpload = r; });
+  const realSendFileBatch = h.out.sendFileBatch;
+  h.out.sendFileBatch = async (chatId, batch, opts) => {
+    await uploadGate;
+    return realSendFileBatch(chatId, batch, opts);
+  };
+  const end1 = m.onAssistantEnd(textMsg("done", { stopReason: "stop" }));
+  await tick();
+  await tick();
+  assert.equal(m.isFinalizing(), true, "Run 1's m3 is gated — finalizingCount > 0");
+  h.cfg.level = "mute"; // the user mutes MID-UPLOAD
+  // Run 2 accumulates content while the chain is busy…
+  m.onAgentStart();
+  await tick();
+  m.onAssistantStart(userMsg("run two"));
+  m.onAssistantStart(textMsg(""));
+  m.onAssistantUpdate(textMsg("run two working"));
+  // …then a steer arrives — the SERIALIZED path (chainBusy) must NOT post the
+  // tail+marker segment into the muted chat (stageFile never stages in mute,
+  // so the chain path is reached via chainBusy, not hasFiles).
+  m.onAssistantStart(userMsg("keep going"));
+  await tick();
+  releaseUpload();
+  await end1;
+  await tick();
+  await tick();
+  assert.equal(
+    h.out.calls.filter((c) => c.kind === "sendRich" && (c.text ?? "").includes("run two working")).length,
+    0,
+    "no mute-level segment leak",
+  );
+});
+
 test("no-file steer regression: fast path untouched — isFinalizing stays false, segment + spinner as before", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
   const m = await seededRun(h);

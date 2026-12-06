@@ -900,19 +900,27 @@ test("upload progress draft: final-byte ghost guard + all-failed cleanup (Review
   await tick();
   assert.equal(uploadDrafts(h).length, 1);
 
-  // a partial tick arms the throttle timer inside the window…
+  // (a) the final byte CANCELS an already-armed throttle timer
   uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size - 4096 });
   await tick();
-  h.advance(2000); // …the window opens and the armed throttled update lands
-  await tick();
-  assert.equal(uploadDrafts(h).length, 2, "the armed throttled update landed before the final byte");
-  // the final byte cancels ALL trailing scheduling — also when the window is
-  // already open (a late send could otherwise race the commit)
+  assert.ok(h.timerCount() >= 1, "the partial tick armed the throttle timer");
   uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size });
   await tick();
   h.advance(2000); // well past any throttle window (1500 ms)
   await tick();
-  assert.equal(uploadDrafts(h).length, 2, "no trailing send is scheduled on the final byte");
+  assert.equal(uploadDrafts(h).length, 1, "the armed timer was cancelled — no trailing send on the final byte");
+
+  // (b) the final byte with the throttle window already OPEN schedules nothing
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size - 2048 });
+  await tick();
+  assert.equal(uploadDrafts(h).length, 2, "window still open (next 1500) — the partial update went out immediately");
+  h.advance(1500); // t=3500 — past the post-send window (3500): now >= uploadNextDraftAt
+  await tick();
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size });
+  await tick();
+  h.advance(2000);
+  await tick();
+  assert.equal(uploadDrafts(h).length, 2, "no trailing send with the window open on the final byte");
 
   gate.release();
   await endP;
@@ -1219,6 +1227,141 @@ test("upload progress draft: per-attempt settle — a stale throttle timer never
   await endP2;
   await tick();
   assert.equal(uploadDrafts(h2).length, 2, "attempt 1 re-raised exactly one draft — no extras");
+});
+
+test("settle parks the pump: a pending tick never emits a trailing draft after the final batch commits", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  const size = 100 * 1024;
+  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
+  const gate = gatedUpload(h);
+  const origHook = h.out.onSendFileBatch;
+  h.out.onSendFileBatch = async (chatId, batch, opts) => {
+    uploadOpts = opts;
+    await origHook?.(chatId, batch, opts);
+  };
+  const parked = parkedDrafts(h);
+  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("big.bin", size), "/proj/big.bin");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  await tick();
+  assert.equal(ups().length, 1);
+  ups()[0]!.resolve(); // the t=0 draft lands → sendFileBatch streams
+  await tick();
+  await tick();
+
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 4096 });
+  await tick();
+  assert.equal(ups().length, 2, "a progress draft is in flight");
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 8192 });
+  await tick(); // pending — queued behind the in-flight send
+
+  gate.release(); // the FINAL batch commits while the draft send is still parked
+  await tick();
+  ups()[1]!.resolve(); // the in-flight send settles DURING settleUploadDraft's await
+  await tick();
+  assert.equal(ups().length, 2, "settle parked the pump — no trailing draft after the commit");
+
+  await endP;
+  await tick();
+  assert.equal(ups().length, 2, "and none after deliverFiles finishes either");
+});
+
+test("settle parks the pump across a retry backoff: no draft send or timer survives into the sleep", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  const size = 64 * 1024;
+  // attempt 0: two progress ticks (one in flight, one pending), then 502
+  h.out.onSendFileBatch = async (_chatId, _batch, opts) => {
+    const attempt = h.out.sendFileBatchAttempts;
+    if (attempt === 0) {
+      opts?.onProgress?.({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 1024 });
+      opts?.onProgress?.({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 2048 });
+    }
+  };
+  h.out.sendFileBatchFailScript = (attempt) => (attempt === 0 ? new TgError("sendDocument", 502, "bad gateway") : undefined);
+  const parked = parkedDrafts(h);
+  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("big.bin", size), "/proj/big.bin");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  await tick();
+  assert.equal(ups().length, 1, "the t=0 draft is in flight");
+  ups()[0]!.resolve(); // → attempt 0 starts: its hook fires both ticks, then 502
+  await tick();
+  await tick();
+  assert.equal(ups().length, 2, "a progress draft is in flight when the 502 lands");
+
+  ups()[1]!.resolve(); // settle is awaiting it — the pump must NOT drain into the backoff
+  await tick();
+  assert.equal(ups().length, 2, "settle parked the pump — nothing drains into the retry backoff");
+  // the backoff sleep + the 4 s upload_document heartbeat are legitimate —
+  // a leaked draft keepalive (17 s) or throttle timer would make it 3
+  assert.ok(h.timerCount() <= 2, "no leaked draft keepalive/throttle timer — only sleep + upload heartbeat");
+
+  h.advance(1000); // the backoff elapses → attempt 1
+  await tick();
+  await tick();
+  assert.equal(ups().length, 3, "attempt 1 re-raises its t=0 draft — no extras");
+  ups()[2]!.resolve(); // attempt 1's t=0 draft lands → sendFileBatch succeeds
+  await tick();
+  await endP;
+  await tick();
+});
+
+test("final-byte ghost guard clears the pending flag — an in-flight send drains to nothing", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 0 });
+  const m = new Mirror(h.deps);
+  const size = 100 * 1024;
+  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
+  const gate = gatedUpload(h);
+  const origHook = h.out.onSendFileBatch;
+  h.out.onSendFileBatch = async (chatId, batch, opts) => {
+    uploadOpts = opts;
+    await origHook?.(chatId, batch, opts);
+  };
+  const parked = parkedDrafts(h);
+  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("big.bin", size), "/proj/big.bin");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  await tick();
+  assert.equal(ups().length, 1);
+  ups()[0]!.resolve();
+  await tick();
+  await tick();
+
+  // a partial tick goes in flight; another partial tick queues behind it…
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 4096 });
+  await tick();
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 8192 });
+  await tick();
+  assert.equal(ups().length, 2);
+  // …then the FINAL byte arrives while that send is still in flight — the
+  // guard must leave NOTHING scheduled behind it (pending included)
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size });
+  await tick();
+  ups()[1]!.resolve();
+  await tick();
+  assert.equal(ups().length, 2, "the pending flag was cleared — no trailing draft");
+
+  gate.release();
+  await endP;
+  await tick();
+  assert.equal(ups().length, 2);
 });
 
 // ── Always reply to m2 (fallback m1) — reply_parameters on every batch ──

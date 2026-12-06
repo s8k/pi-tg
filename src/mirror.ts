@@ -746,8 +746,9 @@ export class Mirror {
     if (stoppedId !== this.draftId && stoppedId !== this.stableDraftId && stoppedId !== this.uploadDraftId) return; // not our stream (e.g. the compact lane)
     this.stableDraftId = this.newDraftId();
     // an upload progress draft on the stopped id is dead server-side too —
-    // the pump continues on the fresh id
-    if (stoppedId === this.uploadDraftId && this.uploadActive) this.uploadDraftId = this.stableDraftId;
+    // rotate it whenever it matches (even while settle parks the pump in a
+    // retry backoff, so the next attempt raises on the fresh id)
+    if (stoppedId === this.uploadDraftId) this.uploadDraftId = this.stableDraftId;
     if (this.draftId === stoppedId) {
       this.draftId = 0;
       this.stopHeartbeat();
@@ -1304,6 +1305,9 @@ export class Mirror {
         let attempt = 0;
         for (;;) {
           if (current.length === 0) break;
+          // settleUploadDraft() parked the pump between attempts — re-arm it
+          // for THIS attempt (its progress ticks and t=0 raise need it live)
+          if (showProgress) this.uploadActive = true;
           // Live GLOBAL totals for the progress draft — recomputed per ATTEMPT
           // ("N of M" counts delivered + remaining files across ALL batches; a
           // FileAccessError splice shrinks M automatically, turning the 3-line
@@ -1354,6 +1358,11 @@ export class Mirror {
                       this.deps.clearTimer(this.uploadThrottleTimer);
                       this.uploadThrottleTimer = undefined;
                     }
+                    // …and leave NOTHING queued behind the final byte: a
+                    // pending/force flag would let the in-flight pump drain
+                    // one trailing send after the commit.
+                    this.uploadPending = false;
+                    this.uploadForce = false;
                     return;
                   }
                   this.scheduleUploadDraft();
@@ -1490,9 +1499,9 @@ export class Mirror {
           } catch {
             // best effort — the next progress tick retries on the throttle window
           }
-          if (!this.uploadActive) break; // teardown ran during the send — re-arm NOTHING
+          if (!this.uploadActive) break; // settle/teardown parked the pump — re-arm NOTHING
           this.uploadNextDraftAt = this.deps.now() + this.deps.cfg.streamEditMs;
-          this.armUploadKeepAlive(chatId);
+          this.armUploadKeepAlive();
         }
       } finally {
         if (this.uploadInflight === runPromise) this.uploadInflight = undefined;
@@ -1525,10 +1534,15 @@ export class Mirror {
   /**
    * Per-ATTEMPT settle (spec): when a sendFileBatch attempt settles, a
    * throttle/keepalive timer armed by the attempt's progress must never fire
-   * into the NEXT batch or the retry backoff — cancel both timers and await
-   * any in-flight draft send before moving on.
+   * into the NEXT batch or the retry backoff, and no draft send may land
+   * after the FINAL batch commits. PARK the pump first (uploadActive false,
+   * pending/force cleared) so the awaited in-flight send's loop exit
+   * re-arms nothing and launches nothing; the next attempt re-arms.
    */
   private async settleUploadDraft(): Promise<void> {
+    this.uploadActive = false;
+    this.uploadPending = false;
+    this.uploadForce = false;
     if (this.uploadThrottleTimer !== undefined) {
       this.deps.clearTimer(this.uploadThrottleTimer);
       this.uploadThrottleTimer = undefined;
@@ -1542,7 +1556,7 @@ export class Mirror {
   }
 
   /** The ~30 s-expiry keepalive: re-send the progress draft every draftHeartbeatMs. */
-  private armUploadKeepAlive(chatId: number): void {
+  private armUploadKeepAlive(): void {
     if (this.uploadKeepAliveTimer !== undefined) {
       this.deps.clearTimer(this.uploadKeepAliveTimer);
       this.uploadKeepAliveTimer = undefined;
@@ -1559,6 +1573,7 @@ export class Mirror {
     this.uploadActive = false; // first — a firing timer must find nothing to send
     this.uploadPending = false;
     this.uploadForce = false;
+    this.uploadDraftId = 0; // no stale id left for onDraftStopped to match
     if (this.uploadThrottleTimer !== undefined) {
       this.deps.clearTimer(this.uploadThrottleTimer);
       this.uploadThrottleTimer = undefined;
@@ -1792,6 +1807,9 @@ export class Mirror {
       return;
     }
 
+    // Mute sends NOTHING (finalize()'s skip) — a level switched mid-run must
+    // not post the serialized segment into the muted chat.
+    if (this.deps.cfg.level === "mute") return;
     // Accumulated log/tail count as content even WITHOUT a live draft: a steer
     // arriving while an earlier finalize holds finalizingCount > 0 (the draft
     // is held) must still segment the pre-steer work — never wipe it.
