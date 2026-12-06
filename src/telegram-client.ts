@@ -180,6 +180,19 @@ export function buildMultipartStream(
       }
       yield CRLF;
     }
+    // Terminal signal: every byte of every file was yielded. Carries the
+    // final per-file numbers so consumers can render a full bar; emitted
+    // once per attempt (a 429 rebuild emits a fresh one per attempt).
+    if (prepared.length > 0) {
+      const last = prepared[prepared.length - 1]!;
+      reportProgress({
+        fileIndex: prepared.length - 1,
+        filename: last.file.filename,
+        fileSize: last.size,
+        batchBytesSent,
+        done: true,
+      });
+    }
     yield closingBytes;
   })());
 

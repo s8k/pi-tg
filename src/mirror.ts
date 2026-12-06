@@ -1353,7 +1353,11 @@ export class Mirror {
                   // to commit the message (which clears the draft). Schedule no
                   // trailing send; only the keepalive timer stays armed while
                   // the HTTP response is awaited.
-                  if (isLastBatch && ev.batchBytesSent >= currentBytes) {
+                  // PRIMARY signal: the stream's terminal `done` event — exact
+                  // even if a file shrank mid-stream (review #9). The byte
+                  // comparison stays as a fallback for events from producers
+                  // that never emit `done`.
+                  if (isLastBatch && (ev.done === true || ev.batchBytesSent >= currentBytes)) {
                     if (this.uploadThrottleTimer !== undefined) {
                       this.deps.clearTimer(this.uploadThrottleTimer);
                       this.uploadThrottleTimer = undefined;

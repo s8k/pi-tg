@@ -617,6 +617,25 @@ test("sendDocument: a throwing onProgress callback never turns the upload into a
   assert.equal(ff.calls.length, 1, "no retry — a callback throw is not a FileAccessError");
 });
 
+test("buildMultipartStream: emits exactly one terminal done event after the final file's last byte", async () => {
+  const dir = tempDir("pi-tg-client-");
+  const a = freshFile(dir, "big.bin", 200 * 1024);
+  const b = freshFile(dir, "small.bin", 10 * 1024);
+  const events: UploadProgressEvent[] = [];
+  const { body } = buildMultipartStream([a, b], { chat_id: "7" }, ["f0", "f1"], undefined, (ev) => events.push({ ...ev }));
+  const reader = body.getReader();
+  for (;;) {
+    const { done } = await reader.read();
+    if (done) break;
+  }
+  const terminal = events.filter((e) => e.done === true);
+  assert.equal(terminal.length, 1, "exactly one terminal event per attempt");
+  const last = terminal[0]!;
+  assert.equal(last.fileIndex, 1, "the terminal event belongs to the last file");
+  assert.equal(last.batchBytesSent, 210 * 1024, "all file bytes accounted for");
+  assert.ok(events.indexOf(last) === events.length - 1, "the terminal event is the LAST progress event");
+});
+
 test("sendMediaGroup: multipart with f0/f1 parts", async () => {
   const dir = tempDir("pi-tg-client-");
   const a = freshFile(dir, "a.png", 3);

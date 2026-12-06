@@ -95,6 +95,13 @@ export interface UploadProgressEvent {
   fileSize: number;
   /** Total file payload bytes yielded so far in THIS batch attempt (excludes multipart headers). */
   batchBytesSent: number;
+  /**
+   * Terminal marker: emitted exactly once per attempt, after the LAST byte
+   * of the FINAL file was yielded. Lets consumers stop scheduling progress
+   * UI without comparing bytes against a preflight size (robust even if a
+   * file shrank mid-stream — review #9). Optional: per-chunk events omit it.
+   */
+  done?: boolean;
 }
 
 /** The rendered pieces of one upload progress draft update (2- or 3-line card). */

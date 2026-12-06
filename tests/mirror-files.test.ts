@@ -1318,6 +1318,45 @@ test("settle parks the pump across a retry backoff: no draft send or timer survi
   await tick();
 });
 
+test("upload progress draft: the ghost guard fires on the terminal done event even when batchBytesSent never reaches the preflight size (shrunk-file case, review #9)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 1500 });
+  const m = new Mirror(h.deps);
+  const size = 100 * 1024;
+  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
+  const gate = gatedUpload(h);
+  const origHook = h.out.onSendFileBatch;
+  h.out.onSendFileBatch = async (chatId, batch, opts) => {
+    uploadOpts = opts;
+    await origHook?.(chatId, batch, opts);
+  };
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("big.bin", size), "/proj/big.bin");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  await tick();
+  assert.equal(uploadDrafts(h).length, 1);
+
+  // a partial tick arms the throttle timer
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size - 4096 });
+  await tick();
+  assert.ok(h.timerCount() >= 1, "the partial tick armed the throttle timer");
+
+  // the file shrank mid-upload: the stream ends with done FAR below the
+  // preflight size — the byte comparison alone would never fire the guard
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size - 40_000, batchBytesSent: size - 40_000, done: true });
+  await tick();
+  h.advance(2000); // well past the armed throttle window
+  await tick();
+  assert.equal(uploadDrafts(h).length, 1, "the done event fired the guard — armed timer cancelled, no trailing send");
+
+  gate.release();
+  await endP;
+  await tick();
+});
+
 test("final-byte ghost guard clears the pending flag — an in-flight send drains to nothing", async () => {
   const h = makeMirrorDeps({ streamEditMs: 0 });
   const m = new Mirror(h.deps);
