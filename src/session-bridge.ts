@@ -1079,6 +1079,7 @@ export class SessionBridge {
             const msg = err instanceof Error ? err.message : String(err);
             const label = item.filename ?? item.mediaKind;
             await out.send(action.chatId, `⚠️ ${label}: ${msg}`, { parseMode: null }).catch(() => {});
+            this.deps.onQueuedAckSent?.(); // the ⚠️ send dismissed any upload draft — re-raise
           }
         }
         // Re-check the disposed flag after the whole download loop: the last

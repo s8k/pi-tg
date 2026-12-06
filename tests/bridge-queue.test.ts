@@ -506,6 +506,25 @@ test("compaction in flight in the drain: queued prompts are rejected with the B6
   assert.equal(s.ackCount(), acksBeforeDrain + 1, "the B6 rejection notice fired onQueuedAckSent — it dismisses an upload draft");
 });
 
+test("mediaBatchPrompt download failure: the per-file ⚠️ fires onQueuedAckSent — it dismisses an upload draft", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  s.deps.downloadAttachment = async (item) => { throw new Error("file expired"); };
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [{ messageId: 1, fileId: "f1", mediaKind: "document", filename: "Q1.xlsx" }],
+    caption: "look at this",
+  });
+  await tick(); await tick(); await tick();
+  assert.ok(
+    s.out.calls.some((c) => c.kind === "send" && /⚠️ Q1\.xlsx: file expired/.test(c.text ?? "")),
+    "the per-file warning goes out",
+  );
+  assert.equal(s.pi.sentPrompts.length, 0, "a fully failed batch never prompts");
+  assert.equal(s.ackCount(), 1, "the ⚠️ send fired onQueuedAckSent — it dismisses an active 📤 upload draft");
+});
+
 test("queued mediaBatchPrompt: dispatched literally with images undefined (Review Focus #4)", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
