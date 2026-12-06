@@ -216,6 +216,51 @@ test("saveInboundAttachment: voice with no filename → attachment.ogg fallback,
   assert.deepEqual(new Uint8Array(readFileSync(att.path)), ogg);
 });
 
+test("saveInboundAttachment: static WebP sticker → attachment.webp, magic-sniffed raster image (isImage, base64, 0o600)", () => {
+  const dir = tempDir("pi-tg-test-att-sticker-webp-");
+  const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20]);
+  const att = saveInboundAttachment(dir, 7, 15, webp, { mediaKind: "sticker", mimeType: "image/webp" });
+  assert.equal(att.path, join(dir, "file-7-15-attachment.webp"), "no file_name → attachment.<webp from image/webp MIME>");
+  assert.equal(att.isImage, true, "RIFF…WEBP magic bytes → raster image");
+  assert.equal(att.mimeType, "image/webp");
+  assert.equal(att.base64, Buffer.from(webp).toString("base64"));
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), webp, "exact bytes on disk");
+  const mode = statSync(att.path).mode & 0o777;
+  if (process.platform !== "win32") assert.equal(mode, 0o600);
+});
+
+test("saveInboundAttachment: static sticker with non-raster bytes (mislabeled/corrupted) → NOT an image", () => {
+  const dir = tempDir("pi-tg-test-att-sticker-fake-");
+  const junk = new TextEncoder().encode("not a real webp at all");
+  const att = saveInboundAttachment(dir, 7, 16, junk, { mediaKind: "sticker", mimeType: "image/webp" });
+  assert.equal(att.path, join(dir, "file-7-16-attachment.webp"));
+  assert.equal(att.isImage, false, "magic bytes govern isImage — non-raster sticker bytes never get an ImageContent");
+  assert.equal(att.base64, undefined);
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), junk, "the raw bytes are persisted");
+});
+
+test("saveInboundAttachment: animated sticker (tgsticker MIME, gzip bytes) → attachment.tgs, isImage false", () => {
+  const dir = tempDir("pi-tg-test-att-sticker-tgs-");
+  const tgs = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 3]);
+  const att = saveInboundAttachment(dir, 7, 17, tgs, { mediaKind: "sticker", mimeType: "application/x-tgsticker" });
+  assert.equal(att.path, join(dir, "file-7-17-attachment.tgs"), "application/x-tgsticker → tgs fallback ext");
+  assert.equal(att.isImage, false);
+  assert.equal(att.mimeType, "application/x-tgsticker");
+  assert.equal(att.base64, undefined);
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), tgs);
+});
+
+test("saveInboundAttachment: video sticker (webm MIME, EBML bytes) → attachment.webm, isImage false", () => {
+  const dir = tempDir("pi-tg-test-att-sticker-webm-");
+  const ebml = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x02, 0x00, 0x00]);
+  const att = saveInboundAttachment(dir, 7, 18, ebml, { mediaKind: "sticker", mimeType: "video/webm" });
+  assert.equal(att.path, join(dir, "file-7-18-attachment.webm"));
+  assert.equal(att.isImage, false);
+  assert.equal(att.mimeType, "video/webm");
+  assert.equal(att.base64, undefined);
+  assert.deepEqual(new Uint8Array(readFileSync(att.path)), ebml);
+});
+
 test("sniffImageMime: JPEG / PNG / GIF / WebP magic bytes, unknown → jpeg default", () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]);
   assert.deepEqual(sniffImageMime(jpeg), { mimeType: "image/jpeg", ext: "jpg" });

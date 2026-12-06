@@ -88,9 +88,9 @@ Requires **Node ≥ 22.19** and **Pi ≥ 0.84**.
 
 ### Sending & Receiving Images and Files
 
-- **Sending media to Pi:** Send a photo, document (`.pdf`, `.xlsx`, `.docx`, `.json`, `.md`, code, archives, …), video, audio, voice message, or GIF, with or without a caption. Captions are used verbatim as your prompt and are never parsed as `/` commands.
+- **Sending media to Pi:** Send a photo, document (`.pdf`, `.xlsx`, `.docx`, `.json`, `.md`, code, archives, …), video, audio, voice message, GIF, or sticker, with or without a caption. Captions are used verbatim as your prompt and are never parsed as `/` commands.
   - **Multi-file uploads:** Send an album — even more than 10 files at once — and `pi-tg` automatically groups them into a single prompt.
-  - **Original vs. compressed images:** Standard Telegram photos are re-encoded as lossy JPEGs — send an image as a file/document (*"Send without compression"*) when Pi needs the exact original bytes. Photos and raster-image documents (`JPEG`/`PNG`/`GIF`/`WebP`) are passed directly to vision models as well as saved locally for Pi's file tools.
+  - **Original vs. compressed images:** Standard Telegram photos are re-encoded as lossy JPEGs — send an image as a file/document (*"Send without compression"*) when Pi needs the exact original bytes. Photos, raster-image documents (`JPEG`/`PNG`/`GIF`/`WebP`), and static WebP stickers are passed directly to vision models as well as saved locally for Pi's file tools; animated (`.tgs`) and video (`.webm`) stickers arrive as regular files.
   - **Size limit:** The Telegram Bot API caps bot downloads at **20 MB** per file — larger files are skipped with a `⚠️` warning without blocking the rest of your upload.
 - **Receiving files from Pi:** Ask Pi to send you screenshots, generated images, archives, or reports — it sends local files back to your chat as unmodified Telegram **documents** (up to **50 MB** per file — the standard Telegram Bot API upload limit, adjustable via `maxFileBytes`; active whenever paired and not in `mute` mode).
 
@@ -181,7 +181,7 @@ Environment variable `PI_TELEGRAM_BOT_TOKEN` overrides the stored token.
 - **Telegram rate limits** — handled automatically (429 backoff and retry).
 - **Known limitations:**
   - Single owner in a private chat only (no group chats).
-  - **Inbound files (Telegram → Pi):** photos, documents, video, audio, voice, and GIFs up to **20 MB** per file (Telegram Bot API download limit; larger files are skipped with a `⚠️` warning). Stickers and other media types are ignored.
+  - **Inbound files (Telegram → Pi):** photos, documents, video, audio, voice, GIFs, and stickers up to **20 MB** per file (Telegram Bot API download limit; larger files are skipped with a `⚠️` warning). Other unsupported media types are ignored.
   - **Outbound files (Pi → Telegram):** up to **50 MB** per file by default (Telegram Bot API upload limit; adjustable via `maxFileBytes`).
 
 ## Development

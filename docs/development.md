@@ -69,7 +69,7 @@ node --test tests/router.test.ts   # single test file
     the Telegram outputs in order); the `⚡️ Message queued` ack re-raises the
     live upload draft (`onQueuedAckSent` → `Mirror.reRaiseUploadDraft`).
 - **Attachments & coalescing:**
-  - *Inbound:* `route()` extracts `photo → animation → document → video → audio → voice`
+  - *Inbound:* `route()` extracts `photo → animation → document → video → audio → voice → sticker`
     into `mediaPrompt` (captions stay literal with `expandPromptTemplates: false`
     and never enter `/` command or dialog routing). `InboundMediaCollector`
     flushes standalone single files at `0 ms` and coalesces albums, `> 10`-file
@@ -79,7 +79,10 @@ node --test tests/router.test.ts   # single test file
     sanitized filenames (`photo-<chat>-<msg>.<ext>` or
     `file-<chat>-<msg>-<safeName>`) and injected as `[Attached image: …]` /
     `[Attached file: …]` lines; photos and magic-byte-verified raster image
-    documents (`JPEG`/`PNG`/`GIF`/`WebP`) also attach inline `ImageContent`.
+    documents (`JPEG`/`PNG`/`GIF`/`WebP`) — and static WebP stickers, which
+    are magic-byte sniffed like documents — also attach inline `ImageContent`.
+    Animated (`.tgs`) and video (`.webm`) stickers are delivered as plain
+    files with no `ImageContent`.
   - *Outbound:* `pi_tg_send_file` is dynamically activated via
     `pi.setActiveTools()` iff `ownerId !== undefined && level !== "mute"`.
     Staging is `statSync`-only (zero file bytes buffered in RAM); skipped files
@@ -128,7 +131,7 @@ rule mechanically.
 | `src/gpu.ts` | NVIDIA GPU temp/util/memory probe for `/status` (never throws, bounded timeout) |
 | `src/sys.ts` | CPU & RAM usage sampler (`SysSampler`) for `/status` |
 | `src/git.ts` | current `cwd` git branch probe for `/status` (bounded timeout) |
-| `src/router.ts` | update → typed action (pure); inbound media extraction (`photo → animation → document → video → audio → voice`) |
+| `src/router.ts` | update → typed action (pure); inbound media extraction (`photo → animation → document → video → audio → voice → sticker`) |
 | `src/command-args.ts` | `/tg internal …` encode/parse (pure) |
 | `src/session-bridge.ts` | all phone-command logic behind `TelegramPi`; immediate prompt dispatch during `m3` (`isFinalizing` polled only for the queued ack + `onQueuedAckSent` re-raise), preflight-gap prompt queue, `/stop` queue clearing, `dispose()` lifecycle |
 | `src/mirror.ts` | Pi events → one blocks draft per turn + `m1 → m2 → m3` finalization, immutable run snapshot, 1-ping notification accounting, upload heartbeat + 📤 progress draft (`reRaiseUploadDraft`), mid-steer file flushing on `finalizeChain` |

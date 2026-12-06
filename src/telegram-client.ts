@@ -271,6 +271,7 @@ export interface TgMessage {
   audio?: TgAudio;
   voice?: TgVoice;
   animation?: TgAnimation;
+  sticker?: TgSticker;
   /** Literal caption — never routed through / command parsing. */
   caption?: string;
 }
@@ -327,6 +328,22 @@ export interface TgAnimation {
   file_unique_id: string;
   file_name?: string;
   mime_type?: string;
+  file_size?: number;
+}
+
+/** A sticker (Bot API Sticker) — static (.webp), animated (.tgs), or video (.webm).
+ * Telegram omits file_name and mime_type; format is indicated by is_animated / is_video. */
+export interface TgSticker {
+  file_id: string;
+  file_unique_id: string;
+  type?: string; // "regular" | "mask" | "custom_emoji"
+  width: number;
+  height: number;
+  is_animated: boolean;
+  is_video: boolean;
+  thumbnail?: TgPhotoSize;
+  emoji?: string;
+  set_name?: string;
   file_size?: number;
 }
 
@@ -787,7 +804,12 @@ export class TelegramClient {
     file: OutFile,
     opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal },
   ): Promise<TgSentMessage> {
-    const fields: Record<string, string> = { chat_id: String(chatId) };
+    const fields: Record<string, string> = {
+      chat_id: String(chatId),
+      // Bot API: prevents Telegram's server-side content-type detection from
+      // re-classifying an uploaded .webp document as a sticker.
+      disable_content_type_detection: "true",
+    };
     if (opts?.disableNotification) fields.disable_notification = "true";
     if (opts?.replyToId !== undefined) fields.reply_parameters = JSON.stringify({ message_id: opts.replyToId, allow_sending_without_reply: true });
     const result = await this.callMultipartStream(
@@ -806,7 +828,15 @@ export class TelegramClient {
   ): Promise<TgSentMessage[]> {
     const fields: Record<string, string> = {
       chat_id: String(chatId),
-      media: JSON.stringify(files.map((_, i) => ({ type: "document", media: `attach://f${i}` }))),
+      // disable_content_type_detection on every InputMediaDocument — same
+      // sticker-reclassification guard as sendDocument (JSON boolean here).
+      media: JSON.stringify(
+        files.map((_, i) => ({
+          type: "document",
+          media: `attach://f${i}`,
+          disable_content_type_detection: true,
+        })),
+      ),
     };
     if (opts?.disableNotification) fields.disable_notification = "true";
     if (opts?.replyToId !== undefined) fields.reply_parameters = JSON.stringify({ message_id: opts.replyToId, allow_sending_without_reply: true });

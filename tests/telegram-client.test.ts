@@ -579,6 +579,10 @@ test("sendDocument: streams multipart — duplex half, content-type + exact cont
   assert.ok(text.includes(`--${boundary}`), "boundary opens the body");
   assert.ok(text.includes('name="chat_id"'), "carries chat_id field");
   assert.ok(text.includes('name="disable_notification"'), "carries disable_notification");
+  assert.ok(
+    text.includes('name="disable_content_type_detection"\r\n\r\ntrue'),
+    "carries disable_content_type_detection=true (never sticker-reclassified)",
+  );
   assert.ok(text.includes('name="document"'), "single file uses the document field");
   assert.ok(text.includes('filename="shot.png"'), "carries the filename");
   assert.ok(text.includes("Content-Type: image/png"), "carries the file's mime type");
@@ -656,8 +660,8 @@ test("sendMediaGroup: multipart with f0/f1 parts", async () => {
   assert.ok(text.includes('name="media"'), "carries the media field");
   const mediaJson = text.match(/name="media"[\s\S]*?\r\n\r\n([^\r\n]+)\r\n/)![1]!;
   assert.deepEqual(JSON.parse(mediaJson), [
-    { type: "document", media: "attach://f0" },
-    { type: "document", media: "attach://f1" },
+    { type: "document", media: "attach://f0", disable_content_type_detection: true },
+    { type: "document", media: "attach://f1", disable_content_type_detection: true },
   ]);
   assert.ok(text.includes('name="f0"') && text.includes('filename="a.png"'));
   assert.ok(text.includes('name="f1"') && text.includes('filename="b.png"'));
@@ -801,10 +805,15 @@ test("sendDocument: UTF-8 + space filename → ASCII-only headers + exact conten
   const captured = ff.calls[0].capturedBodyBytes!;
   assert.equal(headers["content-length"], String(captured.byteLength));
   const text = Buffer.from(captured).toString("latin1");
-  const headerLines = text.split("\r\n\r\n").slice(0, 2).join("\r\n\r\n");
+  // Parts before the file payload: chat_id, disable_content_type_detection,
+  // and the document part's own headers (its Content-Disposition with the
+  // percent-encoded filename must stay ASCII — the raw UTF-8 bytes only ever
+  // appear in the file payload, which is not a header line).
+  const headerLines = text.split("\r\n\r\n").slice(0, 3).join("\r\n\r\n");
   for (const line of headerLines.split("\r\n")) {
     assert.ok(/^[\x20-\x7e]*$/.test(line), `header line must be ASCII: ${line}`);
   }
+  assert.ok(headerLines.includes('filename="caf%C3%A9 1.png"'), "the document part's header is covered by the ASCII check");
   assert.ok(
     text.includes('filename="caf%C3%A9 1.png"'),
     `fallback percent-encoded: ${text}`,

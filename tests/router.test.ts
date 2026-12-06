@@ -299,7 +299,7 @@ test("typed /compact <instructions> carries them (inline-picker parity)", () => 
   assert.deepEqual(route(msgUpdate(2, owner, "/compact"), owner), { kind: "compact", chatId: 7 });
 });
 
-// ── Inbound media (photo / document / video / audio / voice / animation) ──
+// ── Inbound media (photo / document / video / audio / voice / animation / sticker) ──
 
 const photoUpdate = (updateId: number, id: number, opts?: { caption?: string; bot?: boolean; photos?: { file_id: string; file_unique_id: string; width: number; height: number }[] }): TgUpdate => ({
   update_id: updateId,
@@ -386,6 +386,36 @@ test("voice: owner → mediaPrompt (kind voice, no filename); video / audio / an
     route(mediaUpdate(4, 5, { animation: { file_id: "an1", file_unique_id: "u", file_name: "g.gif", mime_type: "video/mp4", file_size: 3 } }), 5),
     { kind: "mediaPrompt", chatId: 7, item: { messageId: 40, fileId: "an1", mediaKind: "animation", filename: "g.gif", mimeType: "video/mp4", fileSize: 3 } },
   );
+});
+
+test("sticker: owner → mediaPrompt (kind sticker); mimeType by is_animated / is_video flags; fileSize preserved when present", () => {
+  // static (.webp) sticker — image/webp, no filename (Sticker has no file_name)
+  assert.deepEqual(
+    route(mediaUpdate(1, 5, { sticker: { file_id: "st1", file_unique_id: "u", width: 512, height: 512, is_animated: false, is_video: false, file_size: 1234 } }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 10, fileId: "st1", mediaKind: "sticker", mimeType: "image/webp", fileSize: 1234 } },
+  );
+  // static sticker without file_size → the key is absent (not undefined)
+  assert.deepEqual(
+    route(mediaUpdate(2, 5, { sticker: { file_id: "st2", file_unique_id: "u", width: 100, height: 100, is_animated: false, is_video: false } }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 20, fileId: "st2", mediaKind: "sticker", mimeType: "image/webp" } },
+  );
+  // animated (.tgs) sticker → application/x-tgsticker
+  assert.deepEqual(
+    route(mediaUpdate(3, 5, { sticker: { file_id: "st3", file_unique_id: "u", width: 320, height: 320, is_animated: true, is_video: false } }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 30, fileId: "st3", mediaKind: "sticker", mimeType: "application/x-tgsticker" } },
+  );
+  // video (.webm) sticker → video/webm
+  assert.deepEqual(
+    route(mediaUpdate(4, 5, { sticker: { file_id: "st4", file_unique_id: "u", width: 360, height: 640, is_animated: false, is_video: true } }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 40, fileId: "st4", mediaKind: "sticker", mimeType: "video/webm" } },
+  );
+});
+
+test("sticker: auth guards — non-owner → notAuthorized; unpaired → notAuthorized; bot sender → ignore", () => {
+  const st = { file_id: "st", file_unique_id: "u", width: 512, height: 512, is_animated: false, is_video: false };
+  assert.deepEqual(route(mediaUpdate(1, 99, { sticker: st }), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+  assert.deepEqual(route(mediaUpdate(2, 42, { sticker: st }), undefined), { kind: "notAuthorized", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(mediaUpdate(3, 5, { sticker: st }, { bot: true }), 5), { kind: "ignore" });
 });
 
 test("GIF: a message with BOTH animation and document → exactly ONE mediaPrompt (no duplication)", () => {
