@@ -113,6 +113,24 @@ test("mediaBatchPrompt (idle, animated + video stickers): [Attached file] lines,
   assert.equal(p.expandPromptTemplates, false);
 });
 
+test("mediaBatchPrompt: filename-less sticker download failure → ⚠️ sticker: <reason> (falls back to mediaKind)", async () => {
+  const { pi, out, deps, onPromptAcceptedCalls } = mediaSetup({
+    download: async () => { throw new Error("network timeout"); },
+  });
+  const bridge = new SessionBridge(deps);
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [{ messageId: 10, fileId: "st1", mediaKind: "sticker", mimeType: "image/webp" }],
+  });
+  const warns = out.calls.filter((c) => c.kind === "send" && c.text?.startsWith("⚠️"));
+  assert.equal(warns.length, 1);
+  assert.equal(warns[0]!.text, "⚠️ sticker: network timeout");
+  assert.equal(warns[0]!.opts?.parseMode, null);
+  assert.equal(pi.sentPrompts.length, 0);
+  assert.equal(onPromptAcceptedCalls(), 0);
+});
+
 test("mediaBatchPrompt with a text-only model: still dispatches the path text and the image part", async () => {
   const pi = new FakePi({ model: { id: "qwen", name: "Qwen", provider: "local", reasoning: false } as PiModel });
   const out = new FakeOut();

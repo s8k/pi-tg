@@ -358,15 +358,19 @@ export function saveInboundAttachment(
     const saved = saveInboundPhoto(dir, chatId, messageId, bytes);
     return { path: saved.path, isImage: true, mimeType: saved.mimeType, base64: saved.base64 };
   }
-  const fallbackExt = INBOUND_EXT_BY_MIME[meta.mimeType ?? ""] ?? INBOUND_FALLBACK_EXT[meta.mediaKind];
+  const raster =
+    meta.mediaKind === "document" || meta.mediaKind === "sticker"
+      ? sniffRasterImageMime(bytes)
+      : undefined;
+  // Prefer magic-byte truth for synthesized fallback extensions (when filename
+  // is absent) so the on-disk extension matches the sniffed MIME type.
+  const fallbackExt =
+    raster?.ext ?? INBOUND_EXT_BY_MIME[meta.mimeType ?? ""] ?? INBOUND_FALLBACK_EXT[meta.mediaKind];
   const safeName = sanitizeInboundFilename(meta.filename, fallbackExt);
   const path = join(dir, `file-${chatId}-${messageId}-${safeName}`);
   writeFileSync(path, bytes, { mode: 0o600 });
-  if (meta.mediaKind === "document" || meta.mediaKind === "sticker") {
-    const raster = sniffRasterImageMime(bytes);
-    if (raster) {
-      return { path, isImage: true, mimeType: raster.mimeType, base64: Buffer.from(bytes).toString("base64") };
-    }
+  if (raster) {
+    return { path, isImage: true, mimeType: raster.mimeType, base64: Buffer.from(bytes).toString("base64") };
   }
   return { path, isImage: false, ...(meta.mimeType !== undefined ? { mimeType: meta.mimeType } : {}) };
 }

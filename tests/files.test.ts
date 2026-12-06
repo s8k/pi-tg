@@ -261,6 +261,37 @@ test("saveInboundAttachment: video sticker (webm MIME, EBML bytes) → attachmen
   assert.deepEqual(new Uint8Array(readFileSync(att.path)), ebml);
 });
 
+test("saveInboundAttachment: sticker with no mimeType → INBOUND_FALLBACK_EXT.sticker (attachment.webp)", () => {
+  const dir = tempDir("pi-tg-test-att-sticker-nomime-");
+  const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20]);
+  const att = saveInboundAttachment(dir, 7, 19, webp, { mediaKind: "sticker" });
+  assert.equal(att.path, join(dir, "file-7-19-attachment.webp"));
+  assert.equal(att.isImage, true);
+  assert.equal(att.mimeType, "image/webp");
+  assert.equal(att.base64, Buffer.from(webp).toString("base64"));
+  const nonRaster = new TextEncoder().encode("unknown sticker bytes");
+  const att2 = saveInboundAttachment(dir, 7, 20, nonRaster, { mediaKind: "sticker" });
+  assert.equal(att2.path, join(dir, "file-7-20-attachment.webp"));
+  assert.equal(att2.isImage, false);
+  assert.equal(att2.mimeType, undefined);
+  assert.equal(att2.base64, undefined);
+});
+
+test("saveInboundAttachment: filename-less raster uses magic-byte ext over declared MIME; explicit filename stays preserved", () => {
+  const dir = tempDir("pi-tg-test-att-magic-ext-");
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  // Filename-less sticker whose raw bytes are PNG despite declared image/webp → attachment.png
+  const att = saveInboundAttachment(dir, 7, 21, png, { mediaKind: "sticker", mimeType: "image/webp" });
+  assert.equal(att.path, join(dir, "file-7-21-attachment.png"), "sniffed magic-byte ext wins over declared MIME when filename is absent");
+  assert.equal(att.isImage, true);
+  assert.equal(att.mimeType, "image/png");
+  // Explicit filename on a document is still preserved verbatim
+  const attDoc = saveInboundAttachment(dir, 7, 22, png, { mediaKind: "document", filename: "keep.webp", mimeType: "image/webp" });
+  assert.equal(attDoc.path, join(dir, "file-7-22-keep.webp"), "explicit filename is not overwritten");
+  assert.equal(attDoc.isImage, true);
+  assert.equal(attDoc.mimeType, "image/png");
+});
+
 test("sniffImageMime: JPEG / PNG / GIF / WebP magic bytes, unknown → jpeg default", () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]);
   assert.deepEqual(sniffImageMime(jpeg), { mimeType: "image/jpeg", ext: "jpg" });
