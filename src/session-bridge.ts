@@ -214,7 +214,8 @@ export interface BridgeDeps {
   /**
    * True while the previous run's finalize (m1→m2→m3) is in flight. Polled in
    * submitOrQueuePrompt's idle branch: an idle "now" dispatch during m3 goes
-   * out immediately (pi queues it internally) BUT still acks with
+   * out immediately (pi is idle — the run starts at once; the mirror's
+   * finalizeChain is what serializes the Telegram output) BUT still acks with
    * ⚡️ Message queued and fires onQueuedAckSent — the plain ack send dismissed
    * the ephemeral upload progress draft. Wired by index.ts to the current
    * mirror; absent in tests that don't exercise it.
@@ -573,8 +574,10 @@ export class SessionBridge {
    * The shared dispatch rule: busy → steer now; starting/queued → queue
    * (sync push + drain kick, then the queued ack); idle & ready → start the
    * run with "now" — EVEN while the previous run's finalize (m3) is in
-   * flight (pi queues the prompt internally; the dispatch still acks with
-   * ⚡️ Message queued and re-raises the upload draft via onQueuedAckSent).
+   * flight (pi is idle — the run starts at once and the mirror's
+   * finalizeChain serializes the Telegram output; the dispatch still acks
+   * with ⚡️ Message queued and re-raises the upload draft via
+   * onQueuedAckSent).
    * The queued branch deliberately does NOT call onPromptAccepted — the T6
    * early draft belongs to the run that actually starts (the mirror spawns it
    * from the real agent_start).
@@ -616,9 +619,10 @@ export class SessionBridge {
       return;
     }
     // 3. Idle & ready — dispatch immediately. Even while the previous run's
-    // finalize (m3) is in flight: pi queues the prompt internally, so the run
-    // starts the moment the previous one settles. The ack + re-raise still go
-    // out — the ⚡️ send dismissed the live upload progress draft.
+    // finalize (m3) is in flight: pi is idle (m3 is Telegram-side delivery,
+    // not pi work), so Run 2 starts at once — the mirror's finalizeChain is
+    // what keeps the OUTPUTS in order. The ack + re-raise still go out — the
+    // ⚡️ send dismissed the live upload progress draft.
     const finalizing = this.deps.isFinalizing?.() ?? false;
     this.markStartingRun();
     this.deps.onPromptAccepted?.();
@@ -663,8 +667,8 @@ export class SessionBridge {
           continue;
         }
         // 3. Idle & ready — dispatch the first one with "now" (even while a
-        // finalize is in flight — pi queues it internally; the run starts the
-        // moment the previous one settles).
+        // finalize is in flight — pi is idle, so the run starts at once; the
+        // mirror's finalizeChain keeps the outputs in order).
         // B6: a manual compaction is in flight (pi.isIdle() === true while
         // the compaction runs) — reject every queued prompt with the same
         // notice the direct prompt path uses, re-raise the compact draft
@@ -676,6 +680,7 @@ export class SessionBridge {
             await this.deps.out
               .send(p.chatId, "🗜 Compaction already in progress — resend your prompt after it finishes")
               .catch(() => {});
+            this.deps.onQueuedAckSent?.(); // the plain notice dismissed any upload draft — re-raise
           }
           if (compact.draftId !== 0)
             void this.deps.out.sendDraft(compact.chatId, compact.draftId, COMPACT_DRAFT, true, true).catch(() => {});
@@ -700,6 +705,7 @@ export class SessionBridge {
           const msg = err instanceof Error ? err.message : String(err);
           this.deps.pi.notifyUi(`pi-tg: ${msg}`, "error");
           await this.deps.out.send(first.chatId, `⚠️ ${escapeHtml(msg)}`).catch(() => {});
+          this.deps.onQueuedAckSent?.(); // the ⚠️ send dismissed any upload draft — re-raise
           continue;
         }
       }
@@ -868,6 +874,7 @@ export class SessionBridge {
       if (chatId !== undefined) {
         try {
           await this.deps.out.send(chatId, `⚠️ ${escapeHtml(msg)}`);
+          this.deps.onQueuedAckSent?.(); // the ⚠️ send dismissed any upload draft — re-raise
         } catch {
           /* best effort */
         }

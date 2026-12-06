@@ -134,6 +134,18 @@ export function buildMultipartStream(
 
   const contentType = `multipart/form-data; boundary=${boundary}`;
 
+  // A throwing progress callback must NEVER abort the upload: a throw from a
+  // per-chunk call would be caught by the stream error handler below and
+  // misclassified as a FileAccessError ("file changed during upload") —
+  // excluding a perfectly healthy file.
+  const reportProgress = (ev: UploadProgressEvent): void => {
+    try {
+      onProgress?.(ev);
+    } catch {
+      // best effort — progress reporting must never break the upload
+    }
+  };
+
   const body = ReadableStream.from((async function* (): AsyncGenerator<Uint8Array> {
     // Per-ATTEMPT byte progress: reset to 0 on every build() call so a 429
     // retry restarts progress cleanly (never accumulating past the file size).
@@ -146,7 +158,7 @@ export function buildMultipartStream(
     for (let i = 0; i < prepared.length; i++) {
       const fp = prepared[i]!;
       // file-start tick: the file begins at the batch's current byte count
-      onProgress?.({ fileIndex: i, filename: fp.file.filename, fileSize: fp.size, batchBytesSent });
+      reportProgress({ fileIndex: i, filename: fp.file.filename, fileSize: fp.size, batchBytesSent });
       yield fp.headerBytes;
       const s = createReadStream(fp.file.path, { start: 0, end: fp.size - 1 });
       let received = 0;
@@ -155,7 +167,7 @@ export function buildMultipartStream(
           received += chunk.length;
           yield chunk;
           batchBytesSent += chunk.length;
-          onProgress?.({ fileIndex: i, filename: fp.file.filename, fileSize: fp.size, batchBytesSent });
+          reportProgress({ fileIndex: i, filename: fp.file.filename, fileSize: fp.size, batchBytesSent });
         }
         if (received < fp.size) {
           throw new FileAccessError(fp.file.path, fp.file.filename, "file changed during upload");

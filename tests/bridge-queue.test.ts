@@ -330,6 +330,7 @@ test("/stop on the T6 early draft during preflight retires the draft and says St
   await bridge.dispatch({ kind: "stop", chatId: 7, draftId: 42 });
   assert.deepEqual(retired, [42], "the early draft is retired — its spinner stops heartbeating");
   assert.equal(lastSend(s.out), "⏹️ Stopping…", "the stop ack goes out — not 'Nothing to stop'");
+  assert.equal(s.ackCount(), 1, "⏹️ Stopping… fired onQueuedAckSent — it dismisses an upload draft");
   await dispatchP;
 });
 
@@ -440,13 +441,14 @@ test("the 2 s fallback timer releases the run-start gap (no agent_start, no agen
   assert.equal(s.pi.sentPrompts[1]!.text, "C");
 });
 
-test("sync sendPrompt throw in the drain: the failure is reported and the remaining prompts keep draining", async () => {
+test("sync sendPrompt throw in the drain: the failure is reported, the ack hook fires, and the remaining prompts keep draining", async () => {
   const s = setup();
   const bridge = new SessionBridge(s.deps);
-  // B dispatches immediately (gap open); C queues behind the gap.
+  // B dispatches immediately (gap open); C and D queue behind the gap.
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "B" });
   await tick(); await tick();
   await bridge.dispatch({ kind: "prompt", chatId: 7, text: "C" });
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "D" });
   const original = s.deps.pi.sendPrompt;
   s.deps.pi.sendPrompt = (text, deliverAs, opts) => {
     if (text === "C") throw new Error("stale context");
@@ -456,12 +458,25 @@ test("sync sendPrompt throw in the drain: the failure is reported and the remain
   await tick(); await tick(); await tick(); await tick();
   assert.deepEqual(
     s.pi.sentPrompts.map((p) => p.text),
-    ["B"],
-    "C failed synchronously in the drain",
+    ["B", "D"],
+    "C failed synchronously in the drain — D still dispatches",
   );
   const warning = s.out.calls.find((c) => c.kind === "send" && /stale context/.test(c.text ?? ""));
   assert.ok(warning, "the failure is reported to the chat");
+  assert.equal(s.ackCount(), 3, "C's + D's queued-acks, plus the ⚠️ send's onQueuedAckSent (it dismisses an upload draft)");
   assert.equal(queuedCount(bridge), 0, "the queue is drained");
+});
+
+test("a direct prompt whose sendPrompt throws synchronously: ⚠️ reported AND onQueuedAckSent fires", async () => {
+  const s = setup();
+  const bridge = new SessionBridge(s.deps);
+  s.deps.pi.sendPrompt = () => { throw new Error("boom"); };
+  await bridge.dispatch({ kind: "prompt", chatId: 7, text: "A" });
+  assert.ok(
+    s.out.calls.some((c) => c.kind === "send" && /boom/.test(c.text ?? "")),
+    "the failure is reported to the chat",
+  );
+  assert.equal(s.ackCount(), 1, "the ⚠️ send fired onQueuedAckSent — it could dismiss an upload draft");
 });
 
 test("compaction in flight in the drain: queued prompts are rejected with the B6 notice", async () => {
@@ -479,6 +494,7 @@ test("compaction in flight in the drain: queued prompts are rejected with the B6
     stopRequested: false,
     controller: new AbortController(),
   };
+  const acksBeforeDrain = s.ackCount(); // C's queued-ack already fired at enqueue
   bridge.onAgentSettled();
   await tick(); await tick(); await tick(); await tick();
   assert.equal(s.pi.sentPrompts.length, 1, "no dispatch into the active manual compaction — C never runs");
@@ -487,6 +503,7 @@ test("compaction in flight in the drain: queued prompts are rejected with the B6
     s.out.calls.some((c) => c.kind === "send" && /Compaction already in progress/.test(c.text ?? "")),
     "the B6 notice goes out",
   );
+  assert.equal(s.ackCount(), acksBeforeDrain + 1, "the B6 rejection notice fired onQueuedAckSent — it dismisses an upload draft");
 });
 
 test("queued mediaBatchPrompt: dispatched literally with images undefined (Review Focus #4)", async () => {

@@ -601,6 +601,22 @@ test("sendDocument: 429 → fresh streamed body retried once", async () => {
   assert.notDeepEqual(bodies[0], bodies[1], "fresh body per attempt");
 });
 
+test("sendDocument: a throwing onProgress callback never turns the upload into a FileAccessError", async () => {
+  const dir = tempDir("pi-tg-client-");
+  const f = freshFile(dir, "shot.png", 500);
+  const ff = makeFakeFetch(() => ({ status: 200, body: { ok: true, result: { message_id: 99, chat: { id: 7, type: "private" }, date: 1 } } }));
+  const c = new TelegramClient("T", { fetchImpl: ff.fetchImpl });
+  let ticks = 0;
+  const out = await c.sendDocument(
+    7,
+    { path: f.path, filename: f.filename, size: f.size, mimeType: "image/png" },
+    { onProgress: () => { ticks++; throw new Error("callback blew up"); } },
+  );
+  assert.equal(out.message_id, 99, "the upload completes despite the throwing callback");
+  assert.ok(ticks > 0, "the progress callback was invoked (and its throws contained)");
+  assert.equal(ff.calls.length, 1, "no retry — a callback throw is not a FileAccessError");
+});
+
 test("sendMediaGroup: multipart with f0/f1 parts", async () => {
   const dir = tempDir("pi-tg-client-");
   const a = freshFile(dir, "a.png", 3);
