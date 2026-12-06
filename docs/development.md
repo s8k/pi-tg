@@ -54,7 +54,7 @@ node --test tests/router.test.ts   # single test file
     LAST chunk (fallback `m1`), so the upload threads under the answer.
   - While `m3` uploads, an ephemeral **upload progress draft** (`📤 Sending …`)
     streams on its own cadence: a 2-line card for a single file
-    (`📤 Sending <file>` / `[ ￭￭￭￭･･･････ ] 1.2 / 5.5 MB`), a 3-line card for
+    (`📤 Sending <file>` / `[ ￭￭￭￭･･････ ] 1.2 / 5.5 MB`), a 3-line card for
     multi-file batches (`📤 Sending N of M files` + `Current: <file> (<size>)`).
     Progress ticks are throttled by `streamEditMs` (latest state wins), a
     `draftHeartbeatMs` keepalive keeps slow uploads inside Telegram's ~30 s
@@ -62,9 +62,10 @@ node --test tests/router.test.ts   # single test file
     guarantee no trailing draft after the upload commits. Mid-steer staged
     files flush SILENTLY onto `finalizeChain` behind the queued segment
     (replying to it) instead of waiting for the turn's finalize.
-  - Prompts arriving while `m3` is in flight dispatch IMMEDIATELY (`now` — pi
-    queues them internally); the `⚡️ Message queued` ack re-raises the live
-    upload draft (`onQueuedAckSent` → `Mirror.reRaiseUploadDraft`).
+  - Prompts arriving while `m3` is in flight dispatch IMMEDIATELY (`now` —
+    pi is idle, so the run starts at once; the mirror's `finalizeChain` keeps
+    the Telegram outputs in order); the `⚡️ Message queued` ack re-raises the
+    live upload draft (`onQueuedAckSent` → `Mirror.reRaiseUploadDraft`).
 - **Attachments & coalescing:**
   - *Inbound:* `route()` extracts `photo → animation → document → video → audio → voice`
     into `mediaPrompt` (captions stay literal with `expandPromptTemplates: false`

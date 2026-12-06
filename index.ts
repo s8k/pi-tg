@@ -224,9 +224,10 @@ export default function piTelegram(pi: ExtensionAPI): void {
       onPreflightAbort: () => safeCall(() => currentMirror?.cancelEarlyDraft()),
       // The prompt queue (event-driven): isFinalizing() is polled by the
       // bridge — a prompt arriving while m1→m2→m3 is in flight dispatches
-      // IMMEDIATELY ("now"; pi queues it internally) but still acks and
-      // re-raises the upload draft. onQueuedAckSent fires after every plain
-      // control send that could dismiss the ephemeral 📤 progress draft.
+      // IMMEDIATELY ("now"; pi is idle, so Run 2 starts at once — it is the
+      // mirror's finalizeChain that keeps the outputs in order) but still
+      // acks and re-raises the upload draft. onQueuedAckSent fires after
+      // every plain control send that could dismiss the ephemeral 📤 draft.
       isFinalizing: () => currentMirror?.isFinalizing() ?? false,
       onQueuedAckSent: () => safeCall(() => currentMirror?.reRaiseUploadDraft()),
       // Inbound media: pre-check the size (Telegram's 20 MB bot download
