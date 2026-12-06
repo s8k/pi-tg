@@ -601,19 +601,21 @@ export class Mirror {
   private finalizingCount = 0;
   /** m3's "upload_document" heartbeat (t=0, then every 4s while m3 is in flight). */
   private uploadHeartbeatTimer: unknown;
-  // ── m3 upload progress draft (📤 Sending …) — isolated from the run
-  // draft's nextDraftAt/pending/inflight pacing so a waiting Run 2 draft
-  // spawns immediately at t=0 when deliverFiles finishes.
+  // ── m3 temporary upload progress message (📤 Sending …) ──
+  // Uses a delayed silent persistent message (sendRich → editRich → 100% →
+  // delete after streamEditMs) rather than sendRichMessageDraft: Telegram
+  // does not clear an ephemeral draft when sendMediaGroup/sendDocument posts,
+  // which otherwise left the draft hanging above delivered files for ~30 s.
   private uploadActive = false;
-  private uploadDraftChat: number | undefined;
-  private uploadDraftId = 0;
-  private uploadNextDraftAt = 0; // earliest time the next throttled progress send may go out
-  private uploadThrottleTimer: unknown;
-  private uploadKeepAliveTimer: unknown; // cfg.draftHeartbeatMs — slow uploads never expire
+  private uploadChatId: number | undefined;
+  private uploadMsgId: number | undefined;
+  private uploadNextAt = 0; // earliest time the next sendRich/editRich may go out
+  private uploadTimer: unknown; // initial show delay (streamEditMs) + edit throttle window
   private uploadInflight: Promise<void> | undefined;
   private uploadLatest: TgBlock[] | undefined; // latest progress blocks (latest state wins)
-  private uploadPending = false; // a tick arrived while a send was in flight — drain after it
-  private uploadForce = false; // send past the throttle window (t=0 / re-raise)
+  private uploadLatestKey: string | undefined; // plain-text key for no-change dedupe
+  private uploadRenderedKey: string | undefined; // last text sent/edited on uploadMsgId
+  private uploadPending = false; // an update arrived while sendRich/editRich was in flight
 
   constructor(deps: MirrorDeps) {
     this.deps = deps;
@@ -783,12 +785,8 @@ export class Mirror {
   }
 
   onDraftStopped(stoppedId: number): void {
-    if (stoppedId !== this.draftId && stoppedId !== this.stableDraftId && stoppedId !== this.uploadDraftId) return; // not our stream (e.g. the compact lane)
+    if (stoppedId !== this.draftId && stoppedId !== this.stableDraftId) return; // not our stream (e.g. the compact lane)
     this.stableDraftId = this.newDraftId();
-    // an upload progress draft on the stopped id is dead server-side too —
-    // rotate it whenever it matches (even while settle parks the pump in a
-    // retry backoff, so the next attempt raises on the fresh id)
-    if (stoppedId === this.uploadDraftId) this.uploadDraftId = this.stableDraftId;
     if (this.draftId === stoppedId) {
       this.draftId = 0;
       this.stopHeartbeat();
@@ -1284,12 +1282,7 @@ export class Mirror {
         // notifies (the error is the final word the user must see).
         msgId = await this.sendPersistent(chatId, blocks, { disableNotification: snap.endKind === "stop" || snap.files.length > 0 });
       if (snap.files.length > 0)
-        await this.deliverFiles(chatId, snap.files, {
-          replyToId: msgId,
-          // degenerate minimal case: no persistent message went out before m3 —
-          // the run's live draft is still on screen; the progress draft reuses it
-          ...(blocks.length === 0 ? { reuseDraftId: snap.draftId } : {}),
-        });
+        await this.deliverFiles(chatId, snap.files, { replyToId: msgId });
     } finally {
       this.finalizingCount--;
       settle?.();
@@ -1314,7 +1307,7 @@ export class Mirror {
   private async deliverFiles(
     chatId: number,
     files: OutFile[],
-    opts?: { silent?: boolean; replyToId?: number; reuseDraftId?: number },
+    opts?: { silent?: boolean; replyToId?: number },
   ): Promise<void> {
     if (files.length === 0) return;
     const { batches, excluded: preflightExcluded } = preflightAndGroupFiles(files, this.deps.cfg.maxFileBytes);
@@ -1325,15 +1318,9 @@ export class Mirror {
     let completedFiles = 0;
     let completedBytes = 0;
     if (batches.length > 0 && showProgress) {
-      // The ephemeral progress draft spawns right BELOW m2 (stable id — a
-      // fresh draft_id re-raises below the last persistent message) — or
-      // reuses the run's live draft id in the degenerate no-message case.
-      this.uploadActive = true;
-      this.uploadDraftChat = chatId;
-      this.uploadDraftId =
-        opts?.reuseDraftId !== undefined && opts.reuseDraftId !== 0
-          ? opts.reuseDraftId
-          : this.stableDraftId || (this.stableDraftId = this.newDraftId());
+      this.uploadChatId = chatId;
+      this.uploadMsgId = undefined;
+      this.uploadRenderedKey = undefined;
     }
     try {
       for (let b = 0; b < batches.length; b++) {
@@ -1345,10 +1332,7 @@ export class Mirror {
         let attempt = 0;
         for (;;) {
           if (current.length === 0) break;
-          // settleUploadDraft() parked the pump between attempts — re-arm it
-          // for THIS attempt (its progress ticks and t=0 raise need it live)
-          if (showProgress) this.uploadActive = true;
-          // Live GLOBAL totals for the progress draft — recomputed per ATTEMPT
+          // Live GLOBAL totals for the progress message — recomputed per ATTEMPT
           // ("N of M" counts delivered + remaining files across ALL batches; a
           // FileAccessError splice shrinks M automatically, turning the 3-line
           // multi-file card into the 2-line single-file card).
@@ -1362,11 +1346,11 @@ export class Mirror {
           }
           const totalFiles = completedFiles + current.length + futureFiles;
           const totalBytes = completedBytes + currentBytes + futureBytes;
-          if (showProgress && this.uploadActive && current.length > 0) {
-            // t=0 progress draft — re-raised below the previous batch/m2 so
-            // multi-batch uploads never sit silent between batches.
+          if (showProgress && current.length > 0) {
+            this.uploadActive = true;
+            this.uploadChatId = chatId;
             const first = current[0]!;
-            this.uploadLatest = uploadProgressBlocks({
+            const initBlocks = uploadProgressBlocks({
               currentFileNumber: completedFiles + 1,
               totalFiles,
               uploadedBytes: completedBytes,
@@ -1374,13 +1358,25 @@ export class Mirror {
               filename: first.filename,
               fileSize: first.size,
             });
-            await this.raiseUploadDraftNow();
+            this.uploadLatest = initBlocks;
+            this.uploadLatestKey = blocksToPlainText(initBlocks);
+            if (this.uploadMsgId === undefined) {
+              // Delay showing the temporary progress message by streamEditMs
+              // (1.5 s default) so fast uploads finish with zero flicker.
+              const delay = this.deps.cfg.streamEditMs;
+              this.uploadNextAt = this.deps.now() + delay;
+              this.armUploadTimer(delay);
+            } else {
+              // Continuing an already-visible message (e.g. FileAccessError
+              // survivor retry or 429 retry): schedule an in-place edit.
+              this.scheduleUploadProgress();
+            }
           }
           const onProgress: ((ev: UploadProgressEvent) => void) | undefined =
             showProgress
               ? (ev: UploadProgressEvent): void => {
                   if (!this.uploadActive) return;
-                  this.uploadLatest = uploadProgressBlocks({
+                  const blocks = uploadProgressBlocks({
                     currentFileNumber: completedFiles + ev.fileIndex + 1,
                     totalFiles,
                     uploadedBytes: Math.min(totalBytes, completedBytes + ev.batchBytesSent),
@@ -1388,28 +1384,16 @@ export class Mirror {
                     filename: ev.filename,
                     fileSize: ev.fileSize,
                   });
-                  // Ghost-guard (Review Focus #1): the final batch yielded its
-                  // last byte — all bytes are with fetch and Telegram is about
-                  // to commit the message (which clears the draft). Schedule no
-                  // trailing send; only the keepalive timer stays armed while
-                  // the HTTP response is awaited.
-                  // PRIMARY signal: the stream's terminal `done` event — exact
-                  // even if a file shrank mid-stream (review #9). The byte
-                  // comparison stays as a fallback for events from producers
-                  // that never emit `done`.
-                  if (isLastBatch && (ev.done === true || ev.batchBytesSent >= currentBytes)) {
-                    if (this.uploadThrottleTimer !== undefined) {
-                      this.deps.clearTimer(this.uploadThrottleTimer);
-                      this.uploadThrottleTimer = undefined;
-                    }
-                    // …and leave NOTHING queued behind the final byte: a
-                    // pending/force flag would let the in-flight pump drain
-                    // one trailing send after the commit.
-                    this.uploadPending = false;
-                    this.uploadForce = false;
+                  this.uploadLatest = blocks;
+                  this.uploadLatestKey = blocksToPlainText(blocks);
+                  if (this.uploadMsgId === undefined) {
+                    // Initial show timer is already armed (or initial sendRich
+                    // is in flight) — never bypass the show delay.
+                    if (this.uploadInflight !== undefined) this.uploadPending = true;
                     return;
                   }
-                  this.scheduleUploadDraft();
+                  if (this.uploadLatestKey === this.uploadRenderedKey) return;
+                  this.scheduleUploadProgress();
                 }
               : undefined;
           try {
@@ -1419,13 +1403,42 @@ export class Mirror {
               ...(opts?.replyToId !== undefined ? { replyToId: opts.replyToId } : {}),
               ...(onProgress !== undefined ? { onProgress } : {}),
             });
-            await this.settleUploadDraft(); // per-ATTEMPT settle — no stale timer/send crosses into the next batch
+            await this.parkUploadProgress();
             if (!disableNotification) notified = true;
             completedFiles += current.length;
             completedBytes += currentBytes;
+            const msgId = this.uploadMsgId;
+            const renderedKey = this.uploadRenderedKey;
+            this.uploadMsgId = undefined;
+            this.uploadRenderedKey = undefined;
+            if (msgId !== undefined) {
+              if (isLastBatch) {
+                // Final batch landed: snap the visible progress card to 100%
+                // and remove it after streamEditMs (1.5 s default).
+                const last = current[current.length - 1]!;
+                const doneBlocks = uploadProgressBlocks({
+                  currentFileNumber: totalFiles,
+                  totalFiles,
+                  uploadedBytes: totalBytes,
+                  totalBytes,
+                  filename: last.filename,
+                  fileSize: last.size,
+                });
+                if (blocksToPlainText(doneBlocks) !== renderedKey) {
+                  await this.deps.out.editRich(chatId, msgId, doneBlocks).catch(() => {});
+                }
+                this.deps.setTimer(() => {
+                  void this.deps.out.delete(chatId, msgId).catch(() => {});
+                }, this.deps.cfg.streamEditMs);
+              } else {
+                // More batches follow: remove this batch's progress card now
+                // so the next batch spawns a fresh one below the posted files.
+                await this.deps.out.delete(chatId, msgId).catch(() => {});
+              }
+            }
             break;
           } catch (err) {
-            await this.settleUploadDraft(); // …and likewise before the retry backoff / survivor retry
+            await this.parkUploadProgress();
             if (err instanceof FileAccessError) {
               const idx = current.findIndex((f) => f.path === err.filePath);
               if (idx >= 0) {
@@ -1456,7 +1469,11 @@ export class Mirror {
       }
     } finally {
       this.clearUploadHeartbeat();
-      await this.stopUploadDraft();
+      await this.parkUploadProgress();
+      await this.deleteUploadProgressNow();
+      this.uploadLatest = undefined;
+      this.uploadLatestKey = undefined;
+      this.uploadChatId = undefined;
     }
     for (let i = 0; i < excluded.length; i++) {
       const { filename, reason } = excluded[i]!;
@@ -1467,85 +1484,59 @@ export class Mirror {
     }
   }
 
-  // ───────────────── upload progress draft (📤 Sending …) ─────────────────
-
-  /** True while the m3 upload progress draft is live (re-raise target). */
-  private uploadDraftLive(): boolean {
-    return this.uploadActive && this.uploadDraftChat !== undefined && this.uploadLatest !== undefined;
-  }
+  // ─────────────── temporary upload progress message (📤 Sending …) ───────────────
 
   /**
-   * Re-raise the live upload progress draft IMMEDIATELY (a plain control send
-   * — ⚡️ Message queued, a B6 rejection — dismissed the ephemeral draft; this
-   * puts the progress bar back below it without waiting for the next tick).
-   * No-op when no upload progress draft is active.
+   * Retained as a no-op for bridge wiring compatibility: upload progress uses
+   * a temporary persistent message (not an ephemeral draft), so plain control
+   * sends (⚡️ Message queued, /stop, B6) never dismiss it.
    */
   reRaiseUploadDraft(): void {
-    if (!this.uploadDraftLive()) return;
-    void this.raiseUploadDraftNow();
+    // no-op: temporary progress message persists across plain sends
   }
 
-  /**
-   * Raise the progress draft NOW (t=0 of a batch attempt, or a re-raise after
-   * a plain control send): clears the pending throttle timer and forces past
-   * the window — single-flight, so it queues behind any in-flight send.
-   */
-  private raiseUploadDraftNow(): Promise<void> {
-    if (this.uploadThrottleTimer !== undefined) {
-      this.deps.clearTimer(this.uploadThrottleTimer);
-      this.uploadThrottleTimer = undefined;
-    }
-    this.pumpUploadDraft(true);
-    const inflight = this.uploadInflight;
-    return inflight !== undefined ? inflight : Promise.resolve();
-  }
-
-  /**
-   * The SINGLE-FLIGHT progress pump ("single in-flight uploadDraftInflight,
-   * latest state wins"): at most one sendDraft is in flight at any time — a
-   * tick that arrives while a send runs only marks `uploadPending`, and the
-   * loop sends the latest blocks exactly once more. When the throttle window
-   * has not opened, ONE timer is armed and re-enters the pump on firing.
-   * `force` (t=0 / re-raise) bypasses the window.
-   */
-  private pumpUploadDraft(force = false): void {
-    if (force) this.uploadForce = true;
+  /** Single-flight sendRich (first show) / editRich (subsequent ticks); latest state wins. */
+  private pumpUploadProgress(): void {
     if (this.uploadInflight !== undefined) {
-      this.uploadPending = true; // the in-flight send drains the latest state
+      this.uploadPending = true;
       return;
     }
-    this.uploadPending = true; // a pump call always requests one send
+    this.uploadPending = true;
     let runPromise: Promise<void> | undefined;
     runPromise = (async (): Promise<void> => {
       try {
-        // never complete synchronously — uploadInflight is assigned below
-        // before the finally-cleanup microtask can run
         await Promise.resolve();
-        while (this.uploadActive && (this.uploadPending || this.uploadForce)) {
-          const forced = this.uploadForce;
-          this.uploadForce = false;
+        while (this.uploadActive && this.uploadPending) {
           this.uploadPending = false;
-          const delay = this.uploadNextDraftAt - this.deps.now();
-          if (delay > 0 && !forced) {
-            if (this.uploadThrottleTimer === undefined) this.armUploadThrottle(delay); // the timer re-enters the pump
+          const delay = this.uploadNextAt - this.deps.now();
+          if (delay > 0) {
+            if (this.uploadTimer === undefined) this.armUploadTimer(delay);
             break;
           }
           const latest = this.uploadLatest;
-          const chatId = this.uploadDraftChat;
-          if (latest === undefined || chatId === undefined) break;
+          const key = this.uploadLatestKey;
+          const chatId = this.uploadChatId;
+          if (latest === undefined || key === undefined || chatId === undefined) break;
           try {
-            const up = await this.deps.out.sendDraft(chatId, this.uploadDraftId, latest, false /* canStop — no Stop on an upload */, true /* keepOnStop */);
-            if (!up) {
-              // The stream is dead — rotate to a fresh id for the rest of the upload.
-              this.stableDraftId = this.newDraftId();
-              this.uploadDraftId = this.stableDraftId;
+            if (this.uploadMsgId === undefined) {
+              const id = await this.deps.out.sendRich(chatId, latest, { disableNotification: true });
+              if (id !== undefined) {
+                this.uploadMsgId = id;
+                this.uploadRenderedKey = key;
+              }
+            } else {
+              if (key === this.uploadRenderedKey) continue;
+              await this.deps.out.editRich(chatId, this.uploadMsgId, latest);
+              this.uploadRenderedKey = key;
             }
-          } catch {
-            // best effort — the next progress tick retries on the throttle window
+            if (!this.uploadActive) break;
+            this.uploadNextAt = this.deps.now() + this.deps.cfg.streamEditMs;
+          } catch (err) {
+            if (!this.uploadActive) break;
+            const retryAfter = err instanceof TgError ? err.retryAfter : undefined;
+            const cooldown = retryAfter != null ? Math.max(retryAfter * 1000, this.deps.cfg.streamEditMs) : this.deps.cfg.streamEditMs;
+            this.uploadNextAt = this.deps.now() + cooldown;
           }
-          if (!this.uploadActive) break; // settle/teardown parked the pump — re-arm NOTHING
-          this.uploadNextDraftAt = this.deps.now() + this.deps.cfg.streamEditMs;
-          this.armUploadKeepAlive();
         }
       } finally {
         if (this.uploadInflight === runPromise) this.uploadInflight = undefined;
@@ -1554,82 +1545,51 @@ export class Mirror {
     this.uploadInflight = runPromise;
   }
 
-  /** Throttled scheduling: pump now when the window is open, else arm one timer. */
-  private scheduleUploadDraft(): void {
-    if (!this.uploadDraftLive()) return;
-    const delay = this.uploadNextDraftAt - this.deps.now();
+  /** Throttled edit scheduling once the temporary progress message exists. */
+  private scheduleUploadProgress(): void {
+    if (!this.uploadActive || this.uploadChatId === undefined || this.uploadLatest === undefined) return;
+    const delay = this.uploadNextAt - this.deps.now();
     if (delay <= 0) {
-      this.pumpUploadDraft();
+      this.pumpUploadProgress();
       return;
     }
-    if (this.uploadThrottleTimer !== undefined) return; // one timer — latest state wins
-    this.armUploadThrottle(delay);
+    if (this.uploadTimer !== undefined) return;
+    this.armUploadTimer(delay);
   }
 
-  /** The one throttle timer — fires the pump when the window opens. */
-  private armUploadThrottle(delay: number): void {
-    this.uploadThrottleTimer = this.deps.setTimer(() => {
-      this.uploadThrottleTimer = undefined;
+  private armUploadTimer(delay: number): void {
+    if (this.uploadTimer !== undefined) {
+      this.deps.clearTimer(this.uploadTimer);
+      this.uploadTimer = undefined;
+    }
+    this.uploadTimer = this.deps.setTimer(() => {
+      this.uploadTimer = undefined;
       if (!this.uploadActive) return;
-      this.pumpUploadDraft();
+      this.pumpUploadProgress();
     }, delay);
   }
 
-  /**
-   * Per-ATTEMPT settle (spec): when a sendFileBatch attempt settles, a
-   * throttle/keepalive timer armed by the attempt's progress must never fire
-   * into the NEXT batch or the retry backoff, and no draft send may land
-   * after the FINAL batch commits. PARK the pump first (uploadActive false,
-   * pending/force cleared) so the awaited in-flight send's loop exit
-   * re-arms nothing and launches nothing; the next attempt re-arms.
-   */
-  private async settleUploadDraft(): Promise<void> {
+  /** Stop the progress timer and await any in-flight sendRich/editRich (keeps uploadMsgId). */
+  private async parkUploadProgress(): Promise<void> {
     this.uploadActive = false;
     this.uploadPending = false;
-    this.uploadForce = false;
-    if (this.uploadThrottleTimer !== undefined) {
-      this.deps.clearTimer(this.uploadThrottleTimer);
-      this.uploadThrottleTimer = undefined;
-    }
-    if (this.uploadKeepAliveTimer !== undefined) {
-      this.deps.clearTimer(this.uploadKeepAliveTimer);
-      this.uploadKeepAliveTimer = undefined;
+    if (this.uploadTimer !== undefined) {
+      this.deps.clearTimer(this.uploadTimer);
+      this.uploadTimer = undefined;
     }
     const inflight = this.uploadInflight;
     if (inflight !== undefined) await inflight.catch(() => {});
   }
 
-  /** The ~30 s-expiry keepalive: re-send the progress draft every draftHeartbeatMs. */
-  private armUploadKeepAlive(): void {
-    if (this.uploadKeepAliveTimer !== undefined) {
-      this.deps.clearTimer(this.uploadKeepAliveTimer);
-      this.uploadKeepAliveTimer = undefined;
+  /** Delete any still-visible progress message immediately (used on failure / teardown). */
+  private async deleteUploadProgressNow(): Promise<void> {
+    const msgId = this.uploadMsgId;
+    const chatId = this.uploadChatId;
+    this.uploadMsgId = undefined;
+    this.uploadRenderedKey = undefined;
+    if (msgId !== undefined && chatId !== undefined) {
+      await this.deps.out.delete(chatId, msgId).catch(() => {});
     }
-    this.uploadKeepAliveTimer = this.deps.setTimer(() => {
-      this.uploadKeepAliveTimer = undefined;
-      if (!this.uploadDraftLive()) return;
-      this.pumpUploadDraft();
-    }, this.deps.cfg.draftHeartbeatMs);
-  }
-
-  /** End of deliverFiles: cancel both timers, await any in-flight send, retire the state. */
-  private async stopUploadDraft(): Promise<void> {
-    this.uploadActive = false; // first — a firing timer must find nothing to send
-    this.uploadPending = false;
-    this.uploadForce = false;
-    this.uploadDraftId = 0; // no stale id left for onDraftStopped to match
-    if (this.uploadThrottleTimer !== undefined) {
-      this.deps.clearTimer(this.uploadThrottleTimer);
-      this.uploadThrottleTimer = undefined;
-    }
-    if (this.uploadKeepAliveTimer !== undefined) {
-      this.deps.clearTimer(this.uploadKeepAliveTimer);
-      this.uploadKeepAliveTimer = undefined;
-    }
-    const inflight = this.uploadInflight;
-    if (inflight) await inflight.catch(() => {});
-    this.uploadLatest = undefined;
-    this.uploadDraftChat = undefined;
   }
 
   // ───────────────────── upload heartbeat (m3) ─────────────────────

@@ -107,8 +107,8 @@ export interface UploadProgressEvent {
 /** The rendered pieces of one upload progress draft update (2- or 3-line card). */
 export interface UploadProgressParts {
   headerLine: string; // "📤 Sending video_clip.mp4" | "📤 Sending 2 of 10 files"
-  bar: string; // "[ ￭￭￭･･･････ ]" — 10 slots, inline code
-  sizePair: string; // "12.4 / 44.4 MB" — both numbers share the TOTAL's unit
+  bar: string; // "[￭￭￭･･･････]" — 10 slots, inline code
+  sizePair: string; // "28% (12.4 / 44.4 MB)" — integer % + shared-unit size pair
   /** "Current: video_clip.mp4 (5.5 MB)" when totalFiles > 1; omitted for a single file. */
   currentLine?: string;
 }
@@ -131,15 +131,18 @@ export function formatUploadProgressParts(input: {
   const uploaded = Math.min(input.totalBytes, Math.max(0, input.uploadedBytes));
   const filled =
     input.totalBytes > 0 ? Math.min(10, Math.max(0, Math.round((uploaded / input.totalBytes) * 10))) : 0;
-  const bar = `[ ${"\uFFED".repeat(filled)}${"\uFF65".repeat(10 - filled)} ]`;
-  let sizePair: string;
+  const pct =
+    input.totalBytes > 0 ? Math.min(100, Math.max(0, Math.round((uploaded / input.totalBytes) * 100))) : 0;
+  const bar = `[${"\uFFED".repeat(filled)}${"\uFF65".repeat(10 - filled)}]`;
+  let sizeText: string;
   if (input.totalBytes >= 1024 * 1024) {
-    sizePair = `${(uploaded / (1024 * 1024)).toFixed(1)} / ${(input.totalBytes / (1024 * 1024)).toFixed(1)} MB`;
+    sizeText = `${(uploaded / (1024 * 1024)).toFixed(1)} / ${(input.totalBytes / (1024 * 1024)).toFixed(1)} MB`;
   } else if (input.totalBytes >= 1024) {
-    sizePair = `${(uploaded / 1024).toFixed(1)} / ${(input.totalBytes / 1024).toFixed(1)} KB`;
+    sizeText = `${(uploaded / 1024).toFixed(1)} / ${(input.totalBytes / 1024).toFixed(1)} KB`;
   } else {
-    sizePair = `${Math.round(uploaded)} / ${Math.round(input.totalBytes)} B`;
+    sizeText = `${Math.round(uploaded)} / ${Math.round(input.totalBytes)} B`;
   }
+  const sizePair = `${pct}% (${sizeText})`;
   const headerLine =
     totalFiles === 1 ? `📤 Sending ${input.filename}` : `📤 Sending ${currentFileNumber} of ${totalFiles} files`;
   return totalFiles > 1

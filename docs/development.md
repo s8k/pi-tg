@@ -52,16 +52,18 @@ node --test tests/router.test.ts   # single test file
     warnings, exactly one message carries a notification ping. `m3` always
     replies (`reply_parameters`, `allow_sending_without_reply: true`) to `m2`'s
     LAST chunk (fallback `m1`), so the upload threads under the answer.
-  - While `m3` uploads, an ephemeral **upload progress draft** (`📤 Sending …`)
-    streams on its own cadence: a 2-line card for a single file
-    (`📤 Sending <file>` / `[ ￭￭････････ ] 1.2 / 5.5 MB`), a 3-line card for
-    multi-file batches (`📤 Sending N of M files` + `Current: <file> (<size>)`).
-    Progress ticks are throttled by `streamEditMs` (latest state wins), a
-    `draftHeartbeatMs` keepalive keeps slow uploads inside Telegram's ~30 s
-    draft expiry, and a final-byte ghost guard plus the `deliverFiles` teardown
-    guarantee no trailing draft after the upload commits. Mid-steer staged
-    files flush SILENTLY onto `finalizeChain` behind the queued segment
-    (replying to it) instead of waiting for the turn's finalize.
+  - While `m3` uploads, a temporary silent **upload progress message**
+    (`📤 Sending …`, `sendRichMessage` → `editRichMessage` → `deleteMessage`)
+    appears after `streamEditMs` (1.5 s default, so fast uploads never flicker):
+    a 2-line card for a single file (`📤 Sending <file>` / `[￭￭････････] 22% (1.2 / 5.5 MB)`)
+    or a 3-line card for multi-file batches (`📤 Sending N of M files` +
+    `Current: <file> (<size>)`). Updates are throttled by `streamEditMs` (1.5 s,
+    skipping unchanged renders and honoring `429 retry_after`); between
+    multi-batch uploads the old card is deleted immediately so the next batch
+    spawns below the posted files, and on the final batch it snaps to `100%`
+    for `1.5 s` before deleting itself. Mid-steer staged files flush SILENTLY
+    onto `finalizeChain` behind the queued segment (replying to it) instead of
+    waiting for the turn's finalize.
   - Prompts arriving while `m3` is in flight dispatch IMMEDIATELY (`now` —
     pi is idle, so the run starts at once; the mirror's `finalizeChain` keeps
     the Telegram outputs in order); the `⚡️ Message queued` ack re-raises the

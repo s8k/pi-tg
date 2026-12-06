@@ -51,8 +51,8 @@ test("formatUploadProgressParts: single file → 2-line card (no Current line)",
     fileSize: 5.5 * MB,
   });
   assert.equal(p.headerLine, "📤 Sending video_clip.mp4");
-  assert.equal(p.bar, "[ ￭￭････････ ]", `round((1.2/5.5)*10) = 2 filled, got ${p.bar}`);
-  assert.equal(p.sizePair, "1.2 / 5.5 MB");
+  assert.equal(p.bar, "[￭￭････････]", `round((1.2/5.5)*10) = 2 filled, got ${p.bar}`);
+  assert.equal(p.sizePair, "22% (1.2 / 5.5 MB)");
   assert.equal(p.currentLine, undefined, "single file has no Current: line");
 });
 
@@ -67,8 +67,8 @@ test("formatUploadProgressParts: multi file → 3-line card with Current line", 
     fileSize: 5.5 * MB,
   });
   assert.equal(p.headerLine, "📤 Sending 2 of 10 files");
-  assert.equal(p.bar, "[ ￭￭￭･･･････ ]", `round((12.4/44.4)*10) = 3 filled, got ${p.bar}`);
-  assert.equal(p.sizePair, "12.4 / 44.4 MB");
+  assert.equal(p.bar, "[￭￭￭･･･････]", `round((12.4/44.4)*10) = 3 filled, got ${p.bar}`);
+  assert.equal(p.sizePair, "28% (12.4 / 44.4 MB)");
   assert.equal(p.currentLine, "Current: video_clip.mp4 (5.5 MB)");
 });
 
@@ -81,8 +81,8 @@ test("formatUploadProgressParts: shared unit scaling — KB keeps both numbers i
     filename: "small.bin",
     fileSize: 512 * 1024,
   });
-  assert.equal(p.sizePair, "0.5 / 512.0 KB", "uploaded is formatted in the TOTAL's unit");
-  assert.equal(p.bar, "[ ･･････････ ]", "0.1% rounds to 0 filled slots");
+  assert.equal(p.sizePair, "0% (0.5 / 512.0 KB)", "uploaded is formatted in the TOTAL's unit");
+  assert.equal(p.bar, "[･･････････]", "0.1% rounds to 0 filled slots");
 });
 
 test("formatUploadProgressParts: clamping — bytes past total fill the bar and cap the pair", () => {
@@ -94,8 +94,8 @@ test("formatUploadProgressParts: clamping — bytes past total fill the bar and 
     filename: "tiny.bin",
     fileSize: 800,
   });
-  assert.equal(p.bar, "[ ￭￭￭￭￭￭￭￭￭￭ ]", "900/800 clamps to a full bar");
-  assert.equal(p.sizePair, "800 / 800 B", "both numbers cap at the total");
+  assert.equal(p.bar, "[￭￭￭￭￭￭￭￭￭￭]", "900/800 clamps to a full bar");
+  assert.equal(p.sizePair, "100% (800 / 800 B)", "both numbers cap at the total");
   assert.equal(p.headerLine, "📤 Sending 2 of 2 files", "file number clamps to totalFiles");
 });
 

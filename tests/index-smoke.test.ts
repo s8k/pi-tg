@@ -2182,12 +2182,13 @@ test("smoke: a Telegram prompt sent while m3 is in flight dispatches IMMEDIATELY
     calls.some((c) => c.method === "sendChatAction" && String(c.body.action ?? "") === "upload_document"),
     "m3 fired sendChatAction(upload_document) at t=0",
   );
-  // the upload progress draft (📤 Sending shot.png) is LIVE on the wire while
-  // m3's sendDocument is held
+  // the temporary upload progress message (📤 Sending shot.png) posts after
+  // streamEditMs (1.5 s) while m3's sendDocument is held
   await waitFor(
-    () => calls.some((c) => c.method === "sendRichMessageDraft" && (c.markdown ?? "").includes("📤 Sending shot.png")),
-    "the 📤 upload progress draft on the wire",
+    () => calls.some((c) => c.method === "sendRichMessage" && (c.markdown ?? "").includes("📤 Sending shot.png")),
+    "the 📤 temporary upload progress message on the wire",
   );
+  const progressMsg = calls.find((c) => c.method === "sendRichMessage" && (c.markdown ?? "").includes("📤 Sending shot.png"))!;
   const sentBefore = [...sentMessages];
 
   // a Telegram prompt arrives while m3 is STILL in flight — it dispatches
@@ -2205,21 +2206,6 @@ test("smoke: a Telegram prompt sent while m3 is in flight dispatches IMMEDIATELY
     "the queued ack goes out",
   );
 
-  // the ack (a plain send) dismissed the ephemeral 📤 draft — onQueuedAckSent
-  // re-raises it BELOW the ack
-  await waitFor(
-    () => {
-      const ackCall = calls.find((c) => c.method === "sendMessage" && String(c.body.text ?? "").includes("⚡️ Message queued"));
-      return (
-        ackCall !== undefined &&
-        calls.some(
-          (c) => c.method === "sendRichMessageDraft" && (c.markdown ?? "").includes("📤 Sending shot.png") && calls.indexOf(c) > calls.indexOf(ackCall),
-        )
-      );
-    },
-    "the 📤 upload draft re-raised below the ack",
-  );
-
   // prompt 2's RUN outputs while m3 is STILL held — its finalize chains
   // behind m3 on finalizeChain: nothing of run 2 lands before m3 resolves
   handlers.get("agent_start")!();
@@ -2235,6 +2221,11 @@ test("smoke: a Telegram prompt sent while m3 is in flight dispatches IMMEDIATELY
   await waitFor(
     () => calls.some((c) => c.method === "sendRichMessage" && c.markdown.includes("Run 2 answer.")),
     "run 2's output lands after m3 resolved",
+  );
+  // the temporary progress message is deleted 1.5 s after m3 resolved
+  await waitFor(
+    () => calls.some((c) => c.method === "deleteMessage" && (c.body as { message_id?: number }).message_id === progressMsg.id),
+    "the 📤 temporary upload progress message is deleted after the 1.5 s hold",
   );
 
   // run 1's m3 carries reply_parameters → run 1's m2 (the answer) — a

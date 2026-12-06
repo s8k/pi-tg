@@ -755,9 +755,13 @@ test("same-basename files in different directories: both staged and delivered (d
   assert.equal(b[0]?.files?.[0]?.filename, "out.png");
   assert.equal(b[0]?.files?.[1]?.filename, "out.png");
 });
-// ── Live upload progress draft (📤 Sending …) + m2/m1 reply threading ──
+// ── Temporary upload progress message (📤 Sending …) + m2/m1 reply threading ──
 
-const uploadDrafts = (h: H): FakeOutCall[] => draftCalls(h).filter((d) => (d.text ?? "").includes("📤 Sending"));
+const uploadRichSends = (h: H): FakeOutCall[] =>
+  h.out.calls.filter((c) => c.kind === "sendRich" && (c.text ?? "").includes("📤 Sending"));
+const uploadRichEdits = (h: H): FakeOutCall[] =>
+  h.out.calls.filter((c) => c.kind === "editRich" && (c.text ?? "").includes("📤 Sending"));
+const deleteCalls = (h: H): FakeOutCall[] => h.out.calls.filter((c) => c.kind === "delete");
 
 const MB = 1024 * 1024;
 
@@ -773,13 +777,41 @@ function gatedUpload(h: H, onHook?: (batch: OutFile[], attempt: number) => void)
   return { release: () => release() };
 }
 
-test("upload progress draft: single file — t=0 2-line draft, throttled update after streamEditMs", async () => {
+test("upload progress message: fast upload (< streamEditMs) shows NO progress message and zero deletes", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 1500 });
+  const m = new Mirror(h.deps);
+  const size = Math.round(1.8 * MB);
+  const gate = gatedUpload(h);
+  m.onAgentStart();
+  await tick();
+  await driveTool(m);
+  m.stageFile(file("shot.png", size), "/proj/shot.png");
+  m.onAssistantStart(textMsg(""));
+  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
+  await tick();
+  await tick();
+
+  // Only 800 ms elapsed (< 1500 ms show delay) — nothing posted yet
+  h.advance(800);
+  await tick();
+  assert.equal(uploadRichSends(h).length, 0, "no progress message before streamEditMs");
+
+  gate.release();
+  await endP;
+  await tick();
+  h.advance(5000);
+  await tick();
+  assert.equal(uploadRichSends(h).length, 0, "fast upload never flashes a progress message");
+  assert.equal(uploadRichEdits(h).length, 0);
+  assert.equal(deleteCalls(h).length, 0);
+});
+
+test("upload progress message: single file — delayed silent sendRich at 1.5 s, throttled editRich, 100% snap + delete after 1.5 s", async () => {
   const h = makeMirrorDeps({ streamEditMs: 1500 });
   const m = new Mirror(h.deps);
   const size = Math.round(5.5 * MB);
   let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const gate = gatedUpload(h, (_batch, _attempt) => {});
-  // capture opts from the real FakeOut call
+  const gate = gatedUpload(h);
   const origHook = h.out.onSendFileBatch;
   h.out.onSendFileBatch = async (chatId, batch, opts) => {
     uploadOpts = opts;
@@ -794,30 +826,57 @@ test("upload progress draft: single file — t=0 2-line draft, throttled update 
   await tick();
   await tick();
 
-  const t0 = uploadDrafts(h);
-  assert.equal(t0.length, 1, "exactly one t=0 upload draft");
-  assert.equal(t0[0]!.text, "📤 Sending video_clip.mp4\n[ ･･････････ ] 0.0 / 5.5 MB");
-  assert.equal(t0[0]!.canStop, false, "the upload draft has no Stop button");
-  assert.equal(t0[0]!.keepOnStop, true);
+  // Not shown at t=0
+  assert.equal(uploadRichSends(h).length, 0);
 
-  // progress inside the streamEditMs window — throttled (latest state wins)
+  // Progress at t=500 ms updates buffered state without bypassing the 1.5 s show delay
+  h.advance(500);
   uploadOpts!.onProgress!({ fileIndex: 0, filename: "video_clip.mp4", fileSize: size, batchBytesSent: Math.round(1.2 * MB) });
   await tick();
-  assert.equal(uploadDrafts(h).length, 1, "throttled — no send inside the window");
+  assert.equal(uploadRichSends(h).length, 0, "still inside initial 1.5 s show delay");
 
+  // At t=1500 ms the temporary silent progress message posts with latest progress
+  h.advance(1000);
+  await tick();
+  const sends = uploadRichSends(h);
+  assert.equal(sends.length, 1, "one silent progress message posted at 1.5 s");
+  assert.equal(sends[0]!.opts?.disableNotification, true, "progress message is silent");
+  assert.equal(sends[0]!.text, "📤 Sending video_clip.mp4\n[￭￭････････] 22% (1.2 / 5.5 MB)", "2-line card, no Current: line");
+  const msgId = sends[0]!.messageId!;
+
+  // Duplicate byte count (unchanged text) → zero editRich calls
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "video_clip.mp4", fileSize: size, batchBytesSent: Math.round(1.2 * MB) });
   h.advance(1500);
   await tick();
-  const after = uploadDrafts(h);
-  assert.equal(after.length, 2, "one throttled send after the window opens");
-  assert.equal(after[1]!.text, "📤 Sending video_clip.mp4\n[ ￭￭････････ ] 1.2 / 5.5 MB", "2-line card, no Current: line");
+  assert.equal(uploadRichEdits(h).length, 0, "unchanged progress skips editRich");
 
+  // New progress → edits in place (window already open)
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "video_clip.mp4", fileSize: size, batchBytesSent: Math.round(3.3 * MB) });
+  await tick();
+  assert.equal(uploadRichEdits(h).length, 1);
+  assert.equal(uploadRichEdits(h)[0]!.messageId, msgId);
+  assert.equal(uploadRichEdits(h)[0]!.text, "📤 Sending video_clip.mp4\n[￭￭￭￭￭￭････] 60% (3.3 / 5.5 MB)");
+
+  // Upload completes → snaps to 100%, stays visible for 1.5 s, then deletes
   gate.release();
   await endP;
   await tick();
+  assert.equal(uploadRichEdits(h).length, 2, "final 100% editRich went out on commit");
+  assert.equal(uploadRichEdits(h)[1]!.text, "📤 Sending video_clip.mp4\n[￭￭￭￭￭￭￭￭￭￭] 100% (5.5 / 5.5 MB)");
+  assert.equal(deleteCalls(h).length, 0, "still visible during the 1.5 s 100% hold");
+
+  h.advance(1499);
+  await tick();
+  assert.equal(deleteCalls(h).length, 0, "not deleted before 1.5 s");
+
+  h.advance(1);
+  await tick();
+  assert.equal(deleteCalls(h).length, 1, "deleted at 1.5 s after 100%");
+  assert.equal(deleteCalls(h)[0]!.messageId, msgId);
 });
 
-test("upload progress draft: 12 files — 3-line card, coalesced throttling, multi-batch continuity + 17 s heartbeat", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 1500, draftHeartbeatMs: 17000 });
+test("upload progress message: 12 files — 3-line card, coalesced editRich, immediate delete between batches, 100% + delete on final", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 1500 });
   const m = new Mirror(h.deps);
   const gates: { release: () => void }[] = [];
   let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
@@ -841,493 +900,161 @@ test("upload progress draft: 12 files — 3-line card, coalesced throttling, mul
   await tick();
   await tick();
 
-  // t=0 draft of batch 1: 3-line multi-file card, 192 B total
-  let ups = uploadDrafts(h);
-  assert.equal(ups.length, 1);
-  assert.equal(ups[0]!.text, "📤 Sending 1 of 12 files\n[ ･･････････ ] 0 / 192 B\nCurrent: f0.png (16 B)");
-
-  // 20 rapid progress events — coalesce into ONE throttled send
-  for (let i = 1; i <= 20; i++)
-    uploadOpts!.onProgress!({ fileIndex: i % 3, filename: `f${i % 3}.png`, fileSize: 16, batchBytesSent: Math.min(192, i * 8) });
-  await tick();
-  assert.equal(uploadDrafts(h).length, 1, "20 rapid events coalesce — nothing sent inside the window");
+  // Batch 1 shows after 1.5 s
   h.advance(1500);
   await tick();
-  ups = uploadDrafts(h);
-  assert.equal(ups.length, 2, "exactly one coalesced send after the window");
-  // latest event: batchBytesSent = 160, fileIndex = 2 → 3 of 12
-  assert.equal(ups[1]!.text, "📤 Sending 3 of 12 files\n[ ￭￭￭￭￭￭￭￭･･ ] 160 / 192 B\nCurrent: f2.png (16 B)");
+  assert.equal(uploadRichSends(h).length, 1);
+  assert.equal(uploadRichSends(h)[0]!.text, "📤 Sending 1 of 12 files\n[･･････････] 0% (0 / 192 B)\nCurrent: f0.png (16 B)");
+  const batch1MsgId = uploadRichSends(h)[0]!.messageId!;
 
-  // release batch 1 → batch 2 starts with an IMMEDIATE t=0 draft (completedFiles = 10)
+  // 20 rapid progress events coalesce into ONE throttled editRich at +1.5 s
+  for (let i = 1; i <= 20; i++)
+    uploadOpts!.onProgress!({ fileIndex: i % 3, filename: `f${i % 3}.png`, fileSize: 16, batchBytesSent: Math.min(160, i * 8) });
+  await tick();
+  assert.equal(uploadRichEdits(h).length, 0, "coalesced inside throttle window");
+  h.advance(1500);
+  await tick();
+  assert.equal(uploadRichEdits(h).length, 1, "one coalesced editRich after 1.5 s");
+  assert.equal(uploadRichEdits(h)[0]!.text, "📤 Sending 3 of 12 files\n[￭￭￭￭￭￭￭￭･･] 83% (160 / 192 B)\nCurrent: f2.png (16 B)");
+
+  // Batch 1 completes → deleted IMMEDIATELY (no 100% hold mid-upload), Batch 2 starts its own 1.5 s show timer
   gates[0]!.release();
   await tick();
   await tick();
-  ups = uploadDrafts(h);
-  assert.equal(ups.length, 3, "batch 2 re-raises the draft immediately");
-  assert.ok(ups[2]!.text!.startsWith("📤 Sending 11 of 12 files"), `batch 2 continues at file 11: ${ups[2]!.text}`);
+  assert.equal(deleteCalls(h).length, 1, "batch 1 progress message deleted immediately");
+  assert.equal(deleteCalls(h)[0]!.messageId, batch1MsgId);
+  assert.equal(uploadRichSends(h).length, 1, "batch 2 waits 1.5 s before showing");
 
-  // stall batch 2 with no progress — the 17 s keepalive re-sends the draft
-  h.advance(17000);
+  h.advance(1500);
   await tick();
-  ups = uploadDrafts(h);
-  assert.ok(ups.length >= 4, "the heartbeat keeps the draft alive during a stalled upload");
+  assert.equal(uploadRichSends(h).length, 2, "batch 2 posts a fresh progress message below batch 1");
+  assert.ok(uploadRichSends(h)[1]!.text!.startsWith("📤 Sending 11 of 12 files"), `got: ${uploadRichSends(h)[1]!.text}`);
+  const batch2MsgId = uploadRichSends(h)[1]!.messageId!;
 
+  // Batch 2 (final) completes → snaps to 100% (12 of 12), deletes after 1.5 s
   gates[1]!.release();
   await endP;
   await tick();
+  assert.equal(uploadRichEdits(h).at(-1)!.messageId, batch2MsgId);
+  assert.equal(uploadRichEdits(h).at(-1)!.text, "📤 Sending 12 of 12 files\n[￭￭￭￭￭￭￭￭￭￭] 100% (192 / 192 B)\nCurrent: f11.png (16 B)");
+  assert.equal(deleteCalls(h).length, 1, "final progress message held for 1.5 s");
+
+  h.advance(1500);
+  await tick();
+  assert.equal(deleteCalls(h).length, 2, "final progress message deleted after 1.5 s");
+  assert.equal(deleteCalls(h)[1]!.messageId, batch2MsgId);
 });
 
-test("upload progress draft: final-byte ghost guard + all-failed cleanup (Review Focus #1)", async () => {
-  // (a) the final batch's last byte stops scheduling throttle sends; after
-  // deliverFiles finishes no timer fires a trailing draft.
+test("upload progress message: 400 failure deletes progress message immediately before ⚠️ (never shows 100%)", async () => {
   const h = makeMirrorDeps({ streamEditMs: 1500 });
   const m = new Mirror(h.deps);
-  const size = 100 * 1024;
-  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
   const gate = gatedUpload(h);
   const origHook = h.out.onSendFileBatch;
   h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
     await origHook?.(chatId, batch, opts);
+    throw new TgError("sendDocument", 400, "bad request");
   };
   m.onAgentStart();
   await tick();
   await driveTool(m);
-  m.stageFile(file("big.bin", size), "/proj/big.bin");
+  m.stageFile(file("shot.png"), "/proj/shot.png");
   m.onAssistantStart(textMsg(""));
   const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
   await tick();
   await tick();
-  assert.equal(uploadDrafts(h).length, 1);
 
-  // (a) the final byte CANCELS an already-armed throttle timer
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size - 4096 });
+  h.advance(1500);
   await tick();
-  assert.ok(h.timerCount() >= 1, "the partial tick armed the throttle timer");
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size });
-  await tick();
-  h.advance(2000); // well past any throttle window (1500 ms)
-  await tick();
-  assert.equal(uploadDrafts(h).length, 1, "the armed timer was cancelled — no trailing send on the final byte");
-
-  // (b) the final byte with the throttle window already OPEN schedules nothing
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size - 2048 });
-  await tick();
-  assert.equal(uploadDrafts(h).length, 2, "window still open (next 1500) — the partial update went out immediately");
-  h.advance(1500); // t=3500 — past the post-send window (3500): now >= uploadNextDraftAt
-  await tick();
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size });
-  await tick();
-  h.advance(2000);
-  await tick();
-  assert.equal(uploadDrafts(h).length, 2, "no trailing send with the window open on the final byte");
+  assert.equal(uploadRichSends(h).length, 1, "progress message shown");
+  const msgId = uploadRichSends(h)[0]!.messageId!;
 
   gate.release();
   await endP;
   await tick();
-  const n = uploadDrafts(h).length;
-  h.advance(30_000);
-  await tick();
-  assert.equal(uploadDrafts(h).length, n, "zero ghost sendDraft calls after deliverFiles finishes");
-
-  // (b) sendFileBatch fails with 400 → the trailing ⚠️ send lands strictly
-  // AFTER the last sendDraft (clearing it), with no sendDraft after.
-  const h2 = makeMirrorDeps({ streamEditMs: 0 });
-  const m2 = new Mirror(h2.deps);
-  h2.out.sendFileBatchFailScript = () => new TgError("sendDocument", 400, "bad request");
-  m2.onAgentStart();
-  await tick();
-  await driveTool(m2);
-  m2.stageFile(file("shot.png"), "/proj/shot.png");
-  await driveToEnd(m2, "ok");
-  const calls = h2.out.calls;
-  const lastDraft = calls.map((c) => c.kind).lastIndexOf("sendDraft");
-  assert.ok(lastDraft >= 0, "the t=0 upload draft went out");
-  const warnIdx = calls.findIndex((c, i) => i > lastDraft && c.kind === "send");
-  assert.ok(warnIdx > lastDraft, "the ⚠️ exclusion send lands after the last sendDraft");
-  assert.match(calls[warnIdx]!.text!, /⚠️ shot\.png/);
-  assert.ok(!calls.slice(warnIdx).some((c) => c.kind === "sendDraft"), "no sendDraft after the clearing ⚠️ send");
+  assert.equal(uploadRichEdits(h).length, 0, "never snapped to 100% on failure");
+  const calls = h.out.calls;
+  const delIdx = calls.findIndex((c) => c.kind === "delete" && c.messageId === msgId);
+  const warnIdx = calls.findIndex((c) => c.kind === "send" && (c.text ?? "").includes("⚠️ shot.png"));
+  assert.ok(delIdx >= 0 && warnIdx > delIdx, "progress message deleted immediately before the ⚠️ notice");
 });
 
-test("upload progress draft: mid-batch FileAccessError shrinks 2 → 1 (3-line → 2-line card) (Review Focus #3)", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 0 });
+test("upload progress message: mid-batch FileAccessError shrinks 2 → 1 in place (3-line → 2-line card) (Review Focus #3)", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 1500 });
   const m = new Mirror(h.deps);
   const bad = file("bad.bin", 4 * MB);
   const good = file("good.bin", 6 * MB);
+  const gates: { release: () => void }[] = [];
+  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
   h.out.onSendFileBatch = async (_chatId, batch, opts) => {
+    uploadOpts = opts;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    gates.push({ release });
+    await gate;
     if (batch.some((f) => f.filename === "bad.bin")) {
-      // attempt 0: an initial progress event, then the failing file throws
-      opts?.onProgress?.({ fileIndex: 0, filename: "bad.bin", fileSize: 4 * MB, batchBytesSent: 1024 });
-    } else {
-      // attempt 1 (survivor only): stream good.bin to 3 MB
-      opts?.onProgress?.({ fileIndex: 0, filename: "good.bin", fileSize: 6 * MB, batchBytesSent: 3 * MB });
+      throw new FileAccessError(bad.path, "bad.bin", "file not found");
     }
   };
-  h.out.sendFileBatchFailScript = (attempt, batch) =>
-    attempt === 0 && batch.some((f) => f.filename === "bad.bin")
-      ? new FileAccessError(bad.path, "bad.bin", "file not found")
-      : undefined;
   m.onAgentStart();
   await tick();
   await driveTool(m);
   m.stageFile(bad, "/proj/bad.bin");
   m.stageFile(good, "/proj/good.bin");
-  await driveToEnd(m, "ok");
-
-  const ups = uploadDrafts(h);
-  assert.ok(ups.length >= 2, "attempt 0 (multi-file) and attempt 1 (survivor) both raised drafts");
-  assert.equal(ups[0]!.text, "📤 Sending 1 of 2 files\n[ ･･････････ ] 0.0 / 10.0 MB\nCurrent: bad.bin (4 MB)");
-  assert.equal(ups.at(-1)!.text, "📤 Sending good.bin\n[ ￭￭￭￭￭･････ ] 3.0 / 6.0 MB", "survivor switches to the 2-line single-file card");
-  assert.ok(!ups.some((d) => /of 1 files/.test(d.text ?? "")), "never renders 'of 1 files'");
-});
-
-test("reRaiseUploadDraft(): re-sends the latest progress inside the throttle window; no-op when no upload is active", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 1500 });
-  const m = new Mirror(h.deps);
-  const gate = gatedUpload(h);
-  m.onAgentStart();
-  await tick();
-  await driveTool(m);
-  m.stageFile(file("shot.png"), "/proj/shot.png");
-  m.onAssistantStart(textMsg(""));
-  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick();
-  const n0 = uploadDrafts(h).length;
-  assert.equal(n0, 1);
-
-  // a plain control send (⚡️ Message queued) dismissed the draft — re-raise it NOW
-  m.reRaiseUploadDraft();
-  await tick();
-  const n1 = uploadDrafts(h).length;
-  assert.equal(n1, 2, "an immediate re-send inside the streamEditMs window");
-  assert.equal(uploadDrafts(h)[1]!.text, uploadDrafts(h)[0]!.text, "the same progress blocks are re-raised");
-
-  gate.release();
-  await endP;
-  await tick();
-  const n2 = uploadDrafts(h).length;
-  m.reRaiseUploadDraft(); // no upload active — no-op
-  await tick();
-  assert.equal(uploadDrafts(h).length, n2, "re-raise with no active upload is a no-op");
-});
-
-/**
- * Park the 📤 upload progress drafts only (the test decides when each
- * in-flight send resolves). Other sendDraft calls (the run's spinner) pass
- * through to the real FakeOut — parking those would deadlock the draft
- * pipeline (finalize awaits the spinner's inflight send before m1).
- */
-function parkedDrafts(h: H): { text: string; resolve: () => void }[] {
-  const parked: { text: string; resolve: () => void }[] = [];
-  const real = h.out.sendDraft.bind(h.out);
-  h.out.sendDraft = (chatId, draftId, blocks, canStop, keepOnStop) => {
-    const text = blocksToPlainText(blocks);
-    if (!text.includes("📤 Sending")) return real(chatId, draftId, blocks, canStop, keepOnStop);
-    return new Promise<boolean>((resolve) => { parked.push({ text, resolve: () => resolve(true) }); });
-  };
-  return parked;
-}
-
-test("upload progress draft: single-flight — stacked ticks never send twice; latest state wins", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 0 }); // the throttle window is ALWAYS open
-  const m = new Mirror(h.deps);
-  const size = 100 * 1024;
-  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const gate = gatedUpload(h);
-  const origHook = h.out.onSendFileBatch;
-  h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
-    await origHook?.(chatId, batch, opts);
-  };
-  const parked = parkedDrafts(h);
-  // the run's spinner draft is parked too — filter for the 📤 progress drafts
-  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
-  m.onAgentStart();
-  await tick();
-  await driveTool(m);
-  m.stageFile(file("big.bin", size), "/proj/big.bin");
   m.onAssistantStart(textMsg(""));
   const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
   await tick();
   await tick();
 
-  // the t=0 draft is the one in-flight send (sendFileBatch waits for it)
-  assert.equal(ups().length, 1, "the t=0 draft is in flight");
-  ups()[0]!.resolve();
-  await tick();
-  await tick();
-  assert.ok(uploadOpts !== undefined, "sendFileBatch started once the t=0 draft resolved");
-
-  // the first tick (window open) goes out — it is now the ONE in-flight send
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 4096 });
-  await tick();
-  assert.equal(ups().length, 2, "the first tick sends once");
-
-  // 9 more rapid ticks while that send is in flight — they never stack
-  for (let i = 2; i <= 10; i++)
-    uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: i * 4096 });
-  await tick();
-  assert.equal(ups().length, 2, "the ticks never stack a second sendDraft on the in-flight one");
-
-  // resolving drains the pending ticks exactly once — with the LATEST state
-  ups()[1]!.resolve();
-  await tick();
-  assert.equal(ups().length, 3, "one coalesced follow-up send");
-  assert.match(ups()[2]!.text, /40(\.0)? \/ 100(\.0)? KB/, "the follow-up carries the latest progress (40 KB of 100 KB)");
-  ups()[2]!.resolve();
-  await tick();
-
-  gate.release();
-  await endP;
-  await tick();
-  assert.equal(ups().length, 3, "no sends after deliverFiles settles");
-});
-
-test("upload progress draft: a sendDraft resolving after teardown must not re-arm the keepalive", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 0 });
-  const m = new Mirror(h.deps);
-  const gate = gatedUpload(h);
-  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const origHook = h.out.onSendFileBatch;
-  h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
-    await origHook?.(chatId, batch, opts);
-  };
-  const parked = parkedDrafts(h);
-  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
-  m.onAgentStart();
-  await tick();
-  await driveTool(m);
-  m.stageFile(file("shot.png"), "/proj/shot.png");
-  m.onAssistantStart(textMsg(""));
-  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick();
-  assert.equal(ups().length, 1, "the t=0 draft is in flight");
-  ups()[0]!.resolve(); // the t=0 draft lands → sendFileBatch starts
-  await tick();
-  await tick();
-
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "shot.png", fileSize: 16, batchBytesSent: 8 });
-  await tick();
-  assert.equal(ups().length, 2, "a progress draft is in flight when teardown starts");
-
-  gate.release();
-  await tick();
-  await tick(); // sendFileBatch resolves; stopUploadDraft awaits the in-flight send
-  ups()[1]!.resolve(); // …and it settles AFTER uploadActive went false
-  await endP;
-  await tick();
-  assert.equal(h.timerCount(), 0, "the late-settling draft send re-armed no keepalive timer");
-});
-
-test("onDraftStopped mid-upload rotates the progress draft id too (the stopped id is dead server-side)", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 0 });
-  const m = new Mirror(h.deps);
-  const gate = gatedUpload(h);
-  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const origHook = h.out.onSendFileBatch;
-  h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
-    await origHook?.(chatId, batch, opts);
-  };
-  m.onAgentStart();
-  await tick();
-  await driveTool(m);
-  m.stageFile(file("shot.png"), "/proj/shot.png");
-  m.onAssistantStart(textMsg(""));
-  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick();
-
-  const ups0 = uploadDrafts(h);
-  assert.equal(ups0.length, 1);
-  const stoppedId = ups0[0]!.draftId!;
-  m.onDraftStopped(stoppedId); // the user stopped the draft while the upload runs
-
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "shot.png", fileSize: 16, batchBytesSent: 8 });
-  await tick();
-  const ups = uploadDrafts(h);
-  assert.equal(ups.length, 2, "the upload continues with progress drafts");
-  assert.notEqual(ups[1]!.draftId, stoppedId, "the next send uses a fresh draft id — the stopped one is filtered server-side");
-
-  gate.release();
-  await endP;
-  await tick();
-});
-
-test("upload progress draft: per-attempt settle — a stale throttle timer never fires into the next batch or the retry backoff", async () => {
-  // (a) between batches: the timer armed during batch 1 is cleared when the
-  // batch settles — advancing past the window sends nothing extra
-  const h = makeMirrorDeps({ streamEditMs: 1500 });
-  const m = new Mirror(h.deps);
-  const gates: { release: () => void }[] = [];
-  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const origHook = h.out.onSendFileBatch;
-  h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
-    await origHook?.(chatId, batch, opts);
-    const gate = new Promise<void>((r) => { gates.push({ release: r }); });
-    await gate;
-  };
-  m.onAgentStart();
-  await tick();
-  await driveTool(m);
-  for (let i = 0; i < 12; i++) m.stageFile(file(`f${i}.png`, 16), `/proj/f${i}.png`);
-  m.onAssistantStart(textMsg(""));
-  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick();
-
-  // a partial tick during batch 1 arms the throttle timer
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "f0.png", fileSize: 16, batchBytesSent: 8 });
-  await tick();
-  assert.ok(h.timerCount() >= 1, "the throttle timer is armed inside the window");
-
-  gates[0]!.release(); // batch 1 settles → the stale timer must be cleared
-  await tick();
-  await tick();
-  assert.equal(uploadDrafts(h).length, 2, "batch 2 raised its t=0 draft; no throttled send from batch 1");
+  // Attempt 0 shows 3-line 2-file card at 1.5 s
   h.advance(1500);
   await tick();
-  assert.equal(uploadDrafts(h).length, 2, "the stale throttle timer fired nothing after the batch settled");
+  assert.equal(uploadRichSends(h).length, 1);
+  assert.equal(uploadRichSends(h)[0]!.text, "📤 Sending 1 of 2 files\n[･･････････] 0% (0.0 / 10.0 MB)\nCurrent: bad.bin (4 MB)");
+  const msgId = uploadRichSends(h)[0]!.messageId!;
+
+  // Attempt 0 fails with FileAccessError → attempt 1 (survivor good.bin) edits SAME message to 2-line card
+  gates[0]!.release();
+  await tick();
+  await tick();
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "good.bin", fileSize: 6 * MB, batchBytesSent: 3 * MB });
+  h.advance(1500);
+  await tick();
+  assert.equal(uploadRichSends(h).length, 1, "reused existing progress message in place");
+  assert.equal(uploadRichEdits(h)[0]!.messageId, msgId);
+  assert.equal(uploadRichEdits(h)[0]!.text, "📤 Sending good.bin\n[￭￭￭￭￭･････] 50% (3.0 / 6.0 MB)", "switched to 2-line single-file card");
+  assert.ok(!uploadRichEdits(h).some((e) => /of 1 files/.test(e.text ?? "")), "never renders 'of 1 files'");
 
   gates[1]!.release();
   await endP;
   await tick();
-
-  // (b) retry backoff: the timer armed before a transient failure must not
-  // fire during the sleep (streamEditMs < RETRY_BACKOFF_MS[0])
-  const h2 = makeMirrorDeps({ streamEditMs: 500 });
-  const m2 = new Mirror(h2.deps);
-  const size = 64 * 1024;
-  let opts2: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  h2.out.onSendFileBatch = async (_chatId, _batch, opts) => {
-    opts2 = opts;
-    opts?.onProgress?.({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 64 });
-  };
-  h2.out.sendFileBatchFailScript = (attempt) =>
-    attempt === 0 ? new TgError("sendDocument", 502, "bad gateway") : undefined;
-  m2.onAgentStart();
+  assert.equal(uploadRichEdits(h).at(-1)!.text, "📤 Sending good.bin\n[￭￭￭￭￭￭￭￭￭￭] 100% (6.0 / 6.0 MB)");
+  h.advance(1500);
   await tick();
-  await driveTool(m2);
-  m2.stageFile(file("big.bin", size), "/proj/big.bin");
-  m2.onAssistantStart(textMsg(""));
-  const endP2 = m2.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick(); // attempt 0: t=0 draft, progress tick, 502 → backoff sleep
-  assert.equal(uploadDrafts(h2).length, 1, "only the t=0 draft of the failed attempt so far");
-  h2.advance(600); // inside the 1000 ms backoff — past the 500 ms throttle window
-  await tick();
-  assert.equal(uploadDrafts(h2).length, 1, "the stale throttle timer fired nothing during the retry backoff");
-  h2.advance(400); // the backoff elapses → attempt 1 re-raises its t=0 draft
-  await tick();
-  await tick();
-  await endP2;
-  await tick();
-  assert.equal(uploadDrafts(h2).length, 2, "attempt 1 re-raised exactly one draft — no extras");
+  assert.equal(deleteCalls(h).length, 1);
 });
 
-test("settle parks the pump: a pending tick never emits a trailing draft after the final batch commits", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 0 });
+test("upload progress message: single-flight edits + retry backoff park + 429 retry_after cooldown", async () => {
+  const h = makeMirrorDeps({ streamEditMs: 500 });
   const m = new Mirror(h.deps);
-  const size = 100 * 1024;
+  const size = 64 * 1024;
   let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const gate = gatedUpload(h);
-  const origHook = h.out.onSendFileBatch;
-  h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
-    await origHook?.(chatId, batch, opts);
-  };
-  const parked = parkedDrafts(h);
-  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
-  m.onAgentStart();
-  await tick();
-  await driveTool(m);
-  m.stageFile(file("big.bin", size), "/proj/big.bin");
-  m.onAssistantStart(textMsg(""));
-  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick();
-  assert.equal(ups().length, 1);
-  ups()[0]!.resolve(); // the t=0 draft lands → sendFileBatch streams
-  await tick();
-  await tick();
-
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 4096 });
-  await tick();
-  assert.equal(ups().length, 2, "a progress draft is in flight");
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 8192 });
-  await tick(); // pending — queued behind the in-flight send
-
-  gate.release(); // the FINAL batch commits while the draft send is still parked
-  await tick();
-  ups()[1]!.resolve(); // the in-flight send settles DURING settleUploadDraft's await
-  await tick();
-  assert.equal(ups().length, 2, "settle parked the pump — no trailing draft after the commit");
-
-  await endP;
-  await tick();
-  assert.equal(ups().length, 2, "and none after deliverFiles finishes either");
-});
-
-test("settle parks the pump across a retry backoff: no draft send or timer survives into the sleep", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 0 });
-  const m = new Mirror(h.deps);
-  const size = 64 * 1024;
-  // attempt 0: two progress ticks (one in flight, one pending), then 502
+  const gates: { release: () => void }[] = [];
   h.out.onSendFileBatch = async (_chatId, _batch, opts) => {
-    const attempt = h.out.sendFileBatchAttempts;
-    if (attempt === 0) {
-      opts?.onProgress?.({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 1024 });
-      opts?.onProgress?.({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 2048 });
+    uploadOpts = opts;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    gates.push({ release });
+    await gate;
+    if (gates.length === 1) throw new TgError("sendDocument", 502, "bad gateway");
+  };
+  let editFailOnce = true;
+  const realEditRich = h.out.editRich.bind(h.out);
+  h.out.editRich = async (chatId, messageId, blocks, opts) => {
+    if (editFailOnce) {
+      editFailOnce = false;
+      throw new TgError("editMessageText", 429, "Too Many Requests", 3);
     }
-  };
-  h.out.sendFileBatchFailScript = (attempt) => (attempt === 0 ? new TgError("sendDocument", 502, "bad gateway") : undefined);
-  const parked = parkedDrafts(h);
-  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
-  m.onAgentStart();
-  await tick();
-  await driveTool(m);
-  m.stageFile(file("big.bin", size), "/proj/big.bin");
-  m.onAssistantStart(textMsg(""));
-  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick();
-  assert.equal(ups().length, 1, "the t=0 draft is in flight");
-  ups()[0]!.resolve(); // → attempt 0 starts: its hook fires both ticks, then 502
-  await tick();
-  await tick();
-  assert.equal(ups().length, 2, "a progress draft is in flight when the 502 lands");
-
-  ups()[1]!.resolve(); // settle is awaiting it — the pump must NOT drain into the backoff
-  await tick();
-  assert.equal(ups().length, 2, "settle parked the pump — nothing drains into the retry backoff");
-  // the backoff sleep + the 4 s upload_document heartbeat are legitimate —
-  // a leaked draft keepalive (17 s) or throttle timer would make it 3
-  assert.ok(h.timerCount() <= 2, "no leaked draft keepalive/throttle timer — only sleep + upload heartbeat");
-
-  h.advance(1000); // the backoff elapses → attempt 1
-  await tick();
-  await tick();
-  assert.equal(ups().length, 3, "attempt 1 re-raises its t=0 draft — no extras");
-  ups()[2]!.resolve(); // attempt 1's t=0 draft lands → sendFileBatch succeeds
-  await tick();
-  await endP;
-  await tick();
-});
-
-test("upload progress draft: the ghost guard fires on the terminal done event even when batchBytesSent never reaches the preflight size (shrunk-file case, review #9)", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 1500 });
-  const m = new Mirror(h.deps);
-  const size = 100 * 1024;
-  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const gate = gatedUpload(h);
-  const origHook = h.out.onSendFileBatch;
-  h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
-    await origHook?.(chatId, batch, opts);
+    return realEditRich(chatId, messageId, blocks, opts);
   };
   m.onAgentStart();
   await tick();
@@ -1337,70 +1064,43 @@ test("upload progress draft: the ghost guard fires on the terminal done event ev
   const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
   await tick();
   await tick();
-  assert.equal(uploadDrafts(h).length, 1);
 
-  // a partial tick arms the throttle timer
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size - 4096 });
+  // Show progress message at 500 ms
+  h.advance(500);
   await tick();
-  assert.ok(h.timerCount() >= 1, "the partial tick armed the throttle timer");
+  assert.equal(uploadRichSends(h).length, 1);
 
-  // the file shrank mid-upload: the stream ends with done FAR below the
-  // preflight size — the byte comparison alone would never fire the guard
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size - 40_000, batchBytesSent: size - 40_000, done: true });
+  // First editRich hits 429 retry_after=3 → cooldown pushes next edit by 3000 ms
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 16 * 1024 });
+  h.advance(500);
   await tick();
-  h.advance(2000); // well past the armed throttle window
-  await tick();
-  assert.equal(uploadDrafts(h).length, 1, "the done event fired the guard — armed timer cancelled, no trailing send");
+  assert.equal(uploadRichEdits(h).length, 0, "429 failed edit was not recorded as success");
 
-  gate.release();
+  // During 3 s cooldown (at +1000 ms), another progress tick does not hammer editRich
+  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 32 * 1024 });
+  h.advance(1000);
+  await tick();
+  assert.equal(uploadRichEdits(h).length, 0, "honors 429 retry_after cooldown");
+
+  // Trigger 502 → parked during 1000 ms retry backoff (no timers fire edits during sleep)
+  gates[0]!.release();
+  await tick();
+  await tick();
+  h.advance(900);
+  await tick();
+  assert.equal(uploadRichEdits(h).length, 0, "parked during retry backoff");
+
+  // Retry backoff finishes (attempt 1) and succeeds
+  h.advance(100);
+  await tick();
+  await tick();
+  gates[1]!.release();
   await endP;
   await tick();
-});
-
-test("final-byte ghost guard clears the pending flag — an in-flight send drains to nothing", async () => {
-  const h = makeMirrorDeps({ streamEditMs: 0 });
-  const m = new Mirror(h.deps);
-  const size = 100 * 1024;
-  let uploadOpts: { onProgress?: (ev: UploadProgressEvent) => void } | undefined;
-  const gate = gatedUpload(h);
-  const origHook = h.out.onSendFileBatch;
-  h.out.onSendFileBatch = async (chatId, batch, opts) => {
-    uploadOpts = opts;
-    await origHook?.(chatId, batch, opts);
-  };
-  const parked = parkedDrafts(h);
-  const ups = (): { text: string; resolve: () => void }[] => parked.filter((p) => p.text.includes("📤 Sending"));
-  m.onAgentStart();
+  assert.equal(uploadRichEdits(h).at(-1)!.text, "📤 Sending big.bin\n[￭￭￭￭￭￭￭￭￭￭] 100% (64.0 / 64.0 KB)");
+  h.advance(500);
   await tick();
-  await driveTool(m);
-  m.stageFile(file("big.bin", size), "/proj/big.bin");
-  m.onAssistantStart(textMsg(""));
-  const endP = m.onAssistantEnd(textMsg("ok", { stopReason: "stop" }));
-  await tick();
-  await tick();
-  assert.equal(ups().length, 1);
-  ups()[0]!.resolve();
-  await tick();
-  await tick();
-
-  // a partial tick goes in flight; another partial tick queues behind it…
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 4096 });
-  await tick();
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: 8192 });
-  await tick();
-  assert.equal(ups().length, 2);
-  // …then the FINAL byte arrives while that send is still in flight — the
-  // guard must leave NOTHING scheduled behind it (pending included)
-  uploadOpts!.onProgress!({ fileIndex: 0, filename: "big.bin", fileSize: size, batchBytesSent: size });
-  await tick();
-  ups()[1]!.resolve();
-  await tick();
-  assert.equal(ups().length, 2, "the pending flag was cleared — no trailing draft");
-
-  gate.release();
-  await endP;
-  await tick();
-  assert.equal(ups().length, 2);
+  assert.equal(deleteCalls(h).length, 1);
 });
 
 // ── Always reply to m2 (fallback m1) — reply_parameters on every batch ──
