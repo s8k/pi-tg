@@ -6,7 +6,7 @@
 
 **Architecture:** `TelegramConfig.muted: boolean` becomes `TelegramConfig.level: "mute" | "minimal" | "full"` (the parser migrates the legacy `muted` key). The level is a *render filter + finalize-branch flag* over the existing machinery: an exported `blocksForLevel()` drops non-visible log blocks, the draft content renders filtered blocks + the streaming tail + the unchanged `<tg-thinking>` bottom line, and `finalize()` collapses the full-level m1/m2 split into ONE persistent message for `minimal` (same notification rules). Command surface: `/level_mute` `/level_minimal` `/level_full` hard-replace `/mute` `/unmute` (router kinds, `command-args` PLAIN set, `BOT_COMMANDS`, bridge dispatch/acks, help); the status card ALWAYS shows the level suffix.
 
-**Tech Stack:** TypeScript (Node ≥ 22.18, native TS type-stripping), `node:test`, no new dependencies. Design: `docs/plans/2026-09-06-output-levels-design.md` (source of truth for strings/behavior; this plan adapts it to the actual code — see adaptation notes).
+**Tech Stack:** TypeScript (Node ≥ 22.18, native TS type-stripping), `node:test`, no new dependencies. Design: `docs/superpowers/specs/2026-09-06-output-levels-design.md` (source of truth for strings/behavior; this plan adapts it to the actual code — see adaptation notes).
 
 **Verification (every task ends with):** `npx tsc --noEmit` (expect: no output) + `node --test` (expect: `# fail 0`).
 
@@ -907,7 +907,7 @@ git commit -m "docs: output levels in comments + README (replaces /mute /unmute)
 
 - **Batches:** execute as two batches with a checkpoint between: batch 1 = Tasks 1–3 (config + command surface + menu), batch 2 = Tasks 4–6 (mirror render filter + finalize + sweep).
 - **Every task commit must be green** (tsc + full suite) — the renames are atomic by design (adaptation notes 1–2 explain why).
-- **Do not touch** `docs/plans/2026-09-04-message-framework-design.md` or other historical design docs — they document superseded behavior.
+- **Do not touch** `docs/superpowers/specs/2026-09-04-message-framework-design.md` or other historical design docs — they document superseded behavior.
 - **Follow-ups explicitly out of scope** (design, chunk 3): token cache columns, card token-totals scope, `RichBlockDetails`/`RichBlockButtons` adoption.
 - **After all tasks:** use the verification-before-completion skill (fresh full run of `npx tsc --noEmit` + `node --test`, evidence in the report), then finishing-a-development-branch.
 

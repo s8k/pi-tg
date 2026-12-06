@@ -1,8 +1,9 @@
-import type { Out, TelegramPi, PiContextUsage, PiSessionInfo } from "./session-bridge.ts";
+import type { Out, TelegramPi, PiContextUsage, PiSessionInfo, PiImageInput } from "./session-bridge.ts";
 import { compactTokenDetail } from "./mirror.ts";
 import type { PiModel, PiThinkingLevel } from "./thinking.ts";
 import type { TelegramState } from "./state.ts";
 import type { TgBlock } from "./rich-blocks.ts";
+import type { OutFile, UploadProgressEvent } from "./files.ts";
 
 // ── Local structural mirrors of pi 0.84.4 (keeps wiring.ts pi-free & testable) ──
 
@@ -14,7 +15,7 @@ export interface PiSlashCommandInfo {
 }
 
 export interface PiLike {
-  sendUserMessage(text: string, opts?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean }): void;
+  sendUserMessage(content: string | ({ type: "text"; text: string } | PiImageInput)[], opts?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean }): void;
   setSessionName(name: string): void;
   getSessionName(): string | undefined;
   setModel(model: PiModel): Promise<boolean>;
@@ -57,6 +58,12 @@ export interface ClientLike {
   sendRichMessage(chatId: number, rich: { blocks: TgBlock[] }, opts?: { replyToId?: number; disableNotification?: boolean; replyMarkup?: unknown }): Promise<{ message_id: number }>;
   editRichMessage(chatId: number, messageId: number, rich: { blocks: TgBlock[] }, opts?: { replyMarkup?: unknown }): Promise<boolean>;
   sendRichMessageDraft(chatId: number, draftId: number, rich: { blocks: TgBlock[] }, canStop?: boolean, keepOnStop?: boolean): Promise<boolean>;
+  /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
+  sendDocument?(chatId: number, file: OutFile, opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal }): Promise<{ message_id: number }>;
+  /** Optional — present on the TelegramClient. Telegram requires 2..10 items per call. */
+  sendMediaGroup?(chatId: number, files: OutFile[], opts?: { disableNotification?: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal }): Promise<{ message_id: number }[]>;
+  /** Optional — present on the TelegramClient; the makeOut adapter degrades cleanly when absent (older stand-ins). */
+  sendChatAction?(chatId: number, action: "upload_document"): Promise<boolean>;
 }
 
 // ── Out adapter: client + state tracking + persist ──
@@ -84,6 +91,34 @@ export function makeOut(client: ClientLike, state: TelegramState, persist: () =>
       return client.editMessageText(chatId, messageId, text, { parseMode, replyMarkup: opts?.replyMarkup });
     },
     delete: (chatId, messageId) => client.deleteMessage(chatId, messageId),
+    /**
+     * Outbound attachments — one batch: 1 → sendDocument; 2..10 →
+     * sendMediaGroup. The mirror owns batching, exclusion, and the
+     * notification accounting. All message_ids are recorded and persisted
+     * exactly once (per call).
+     */
+    async sendFileBatch(chatId, batch, opts) {
+      if (batch.length === 0) return []; // degenerate — never a transport call
+      if (!client.sendDocument || !client.sendMediaGroup) throw new Error("client does not support file uploads");
+      const fileOpts: { disableNotification: boolean; maxFileBytes?: number; replyToId?: number; onProgress?: (ev: UploadProgressEvent) => void; signal?: AbortSignal } = {
+        disableNotification: opts?.disableNotification ?? false,
+      };
+      if (opts?.maxFileBytes !== undefined) fileOpts.maxFileBytes = opts.maxFileBytes;
+      if (opts?.replyToId !== undefined) fileOpts.replyToId = opts.replyToId;
+      if (opts?.onProgress !== undefined) fileOpts.onProgress = opts.onProgress;
+      if (opts?.signal !== undefined) fileOpts.signal = opts.signal;
+      const sent = batch.length === 1
+        ? [await client.sendDocument(chatId, batch[0]!, fileOpts)]
+        : await client.sendMediaGroup(chatId, batch, fileOpts);
+      const ids: number[] = [];
+      for (const m of sent) ids.push(m.message_id);
+      for (const id of ids) state.addSent(id);
+      await persist();
+      return ids;
+    },
+    sendChatAction: client.sendChatAction
+      ? async (chatId: number, action: "upload_document") => client.sendChatAction!(chatId, action)
+      : async () => false,
   };
 }
 
@@ -151,12 +186,27 @@ export function makeTelegramPi(deps: TelegramPiDeps): TelegramPi {
     },
     isIdle: () => ctx()?.isIdle() ?? true,
     abort: () => requireCtx().abort(),
-    sendPrompt(text, deliverAs) {
+    sendPrompt(text, deliverAs, opts) {
+      // Literal prompts: expandPromptTemplates: false when the caller asks
+      // for it (captions / attachment-line prompts may start with `/`) or
+      // when image parts ride along (the caption-as-prompt path). Omitted →
+      // templates expand (plain text prompts).
+      const images = opts?.images;
+      const expand = opts?.expandPromptTemplates === false || (images?.length ?? 0) > 0 ? false : true;
+      if (images && images.length > 0) {
+        deps.pi.sendUserMessage(
+          [{ type: "text", text }, ...images],
+          deliverAs === "steer"
+            ? { deliverAs: "steer", expandPromptTemplates: false }
+            : { expandPromptTemplates: false }
+        );
+        return;
+      }
       deps.pi.sendUserMessage(
         text,
         deliverAs === "steer"
-          ? { deliverAs: "steer", expandPromptTemplates: true }
-          : { expandPromptTemplates: true }
+          ? { deliverAs: "steer", expandPromptTemplates: expand }
+          : { expandPromptTemplates: expand }
       );
     },
     /**
@@ -188,9 +238,16 @@ export function makeTelegramPi(deps: TelegramPiDeps): TelegramPi {
       void c.switchSession(path).catch(() => {});
     },
     waitForIdle: async () => {
-      const c = requireCtx();
-      if (!c.waitForIdle) throw new Error("no active Pi context");
-      await c.waitForIdle();
+      const c = ctx();
+      if (!c) throw new Error("no active Pi context");
+      if (c.waitForIdle) {
+        await c.waitForIdle();
+        return;
+      }
+      // Session contexts have no waitForIdle — when the session is idle the
+      // wait is a no-op; a busy session has nothing honest to wait on.
+      if (c.isIdle()) return;
+      throw new Error("no active Pi context");
     },
     compact(onDone, instructions) {
       requireCtx().compact({

@@ -298,3 +298,136 @@ test("typed /compact <instructions> carries them (inline-picker parity)", () => 
   assert.deepEqual(route(msgUpdate(1, owner, "/compact keep the tests"), owner), { kind: "compact", chatId: 7, instructions: "keep the tests" });
   assert.deepEqual(route(msgUpdate(2, owner, "/compact"), owner), { kind: "compact", chatId: 7 });
 });
+
+// ── Inbound media (photo / document / video / audio / voice / animation) ──
+
+const photoUpdate = (updateId: number, id: number, opts?: { caption?: string; bot?: boolean; photos?: { file_id: string; file_unique_id: string; width: number; height: number }[] }): TgUpdate => ({
+  update_id: updateId,
+  message: {
+    message_id: updateId * 10,
+    date: 1,
+    chat,
+    from: from(id, opts?.bot ?? false),
+    photo: opts?.photos ?? [
+      { file_id: "small", file_unique_id: "u1", width: 90, height: 90 },
+      { file_id: "medium", file_unique_id: "u2", width: 320, height: 240 },
+      { file_id: "large", file_unique_id: "u3", width: 800, height: 600 },
+    ],
+    ...(opts?.caption !== undefined ? { caption: opts.caption } : {}),
+  },
+});
+
+const mediaUpdate = (updateId: number, id: number, media: Record<string, unknown>, opts?: { caption?: string; bot?: boolean; mediaGroupId?: string }): TgUpdate => ({
+  update_id: updateId,
+  message: {
+    message_id: updateId * 10,
+    date: 1,
+    chat,
+    from: from(id, opts?.bot ?? false),
+    ...media,
+    ...(opts?.caption !== undefined ? { caption: opts.caption } : {}),
+    ...(opts?.mediaGroupId !== undefined ? { media_group_id: opts.mediaGroupId } : {}),
+  },
+});
+
+test("photo: owner → mediaPrompt (kind photo) with the largest PhotoSize + literal caption (never /commands)", () => {
+  assert.deepEqual(route(photoUpdate(1, 5, { caption: "/status bar overlaps" }), 5), {
+    kind: "mediaPrompt", chatId: 7,
+    item: { messageId: 10, fileId: "large", mediaKind: "photo", caption: "/status bar overlaps" },
+  });
+  // whitespace caption → omitted
+  assert.deepEqual(route(photoUpdate(2, 5, { caption: "   " }), 5), {
+    kind: "mediaPrompt", chatId: 7,
+    item: { messageId: 20, fileId: "large", mediaKind: "photo" },
+  });
+  // no caption → omitted
+  assert.deepEqual(route(photoUpdate(3, 5), 5), {
+    kind: "mediaPrompt", chatId: 7,
+    item: { messageId: 30, fileId: "large", mediaKind: "photo" },
+  });
+});
+
+test("document: owner → mediaPrompt with filename, mimeType, fileSize; media_group_id carried", () => {
+  assert.deepEqual(
+    route(mediaUpdate(1, 5, { document: { file_id: "doc1", file_unique_id: "u", file_name: "Q1 report.xlsx", mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", file_size: 12345 } }), 5),
+    {
+      kind: "mediaPrompt", chatId: 7,
+      item: { messageId: 10, fileId: "doc1", mediaKind: "document", filename: "Q1 report.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", fileSize: 12345 },
+    },
+  );
+  assert.deepEqual(
+    route(mediaUpdate(2, 5, { document: { file_id: "doc2", file_unique_id: "u", file_name: "a.png" } }, { mediaGroupId: "g1", caption: "check" }), 5),
+    {
+      kind: "mediaPrompt", chatId: 7,
+      item: { messageId: 20, fileId: "doc2", mediaKind: "document", filename: "a.png", mediaGroupId: "g1", caption: "check" },
+    },
+  );
+  // a document without file_name / mime_type / file_size → those keys are absent
+  assert.deepEqual(route(mediaUpdate(3, 5, { document: { file_id: "doc3", file_unique_id: "u" } }), 5), {
+    kind: "mediaPrompt", chatId: 7,
+    item: { messageId: 30, fileId: "doc3", mediaKind: "document" },
+  });
+});
+
+test("voice: owner → mediaPrompt (kind voice, no filename); video / audio / animation kinds", () => {
+  assert.deepEqual(
+    route(mediaUpdate(1, 5, { voice: { file_id: "v1", file_unique_id: "u", mime_type: "audio/ogg", file_size: 999 } }, { caption: "note" }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 10, fileId: "v1", mediaKind: "voice", mimeType: "audio/ogg", fileSize: 999, caption: "note" } },
+  );
+  assert.deepEqual(
+    route(mediaUpdate(2, 5, { video: { file_id: "vid1", file_unique_id: "u", file_name: "clip.mp4", mime_type: "video/mp4", file_size: 1 } }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 20, fileId: "vid1", mediaKind: "video", filename: "clip.mp4", mimeType: "video/mp4", fileSize: 1 } },
+  );
+  assert.deepEqual(
+    route(mediaUpdate(3, 5, { audio: { file_id: "au1", file_unique_id: "u", file_name: "track.mp3", mime_type: "audio/mpeg", file_size: 2 } }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 30, fileId: "au1", mediaKind: "audio", filename: "track.mp3", mimeType: "audio/mpeg", fileSize: 2 } },
+  );
+  assert.deepEqual(
+    route(mediaUpdate(4, 5, { animation: { file_id: "an1", file_unique_id: "u", file_name: "g.gif", mime_type: "video/mp4", file_size: 3 } }), 5),
+    { kind: "mediaPrompt", chatId: 7, item: { messageId: 40, fileId: "an1", mediaKind: "animation", filename: "g.gif", mimeType: "video/mp4", fileSize: 3 } },
+  );
+});
+
+test("GIF: a message with BOTH animation and document → exactly ONE mediaPrompt (no duplication)", () => {
+  const a = route(
+    mediaUpdate(1, 5, {
+      animation: { file_id: "an1", file_unique_id: "u", file_name: "g.gif", mime_type: "video/mp4", file_size: 3 },
+      document: { file_id: "doc1", file_unique_id: "u", file_name: "g.gif", mime_type: "video/mp4", file_size: 3 },
+    }),
+    5,
+  );
+  assert.equal(a.kind, "mediaPrompt");
+  if (a.kind === "mediaPrompt") {
+    assert.equal(a.item.mediaKind, "animation", "the more specific field wins — one item, never two");
+  }
+});
+
+test("media: unpaired user → pair only for /start caption, else notAuthorized", () => {
+  assert.deepEqual(route(photoUpdate(1, 42, { caption: "/start" }), undefined), { kind: "pair", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(photoUpdate(2, 42, { caption: "/start@MyBot" }), undefined), { kind: "pair", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(photoUpdate(3, 42, { caption: "hi" }), undefined), { kind: "notAuthorized", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(photoUpdate(4, 42), undefined), { kind: "notAuthorized", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(mediaUpdate(5, 42, { document: { file_id: "d", file_unique_id: "u" } }, { caption: "/start" }), undefined), { kind: "pair", chatId: 7, fromId: 42 });
+  assert.deepEqual(route(mediaUpdate(6, 42, { document: { file_id: "d", file_unique_id: "u" } }), undefined), { kind: "notAuthorized", chatId: 7, fromId: 42 });
+});
+
+test("media: non-owner → notAuthorized; bot sender → ignore", () => {
+  assert.deepEqual(route(photoUpdate(1, 99, { caption: "hi" }), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+  assert.deepEqual(route(photoUpdate(2, 99), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+  assert.deepEqual(route(photoUpdate(3, 5, { bot: true }), 5), { kind: "ignore" });
+  assert.deepEqual(route(mediaUpdate(4, 99, { voice: { file_id: "v", file_unique_id: "u" } }), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+  // the largest PhotoSize wins even with a single-entry list
+  assert.deepEqual(route(photoUpdate(5, 5, { photos: [{ file_id: "only", file_unique_id: "u", width: 10, height: 10 }] }), 5), {
+    kind: "mediaPrompt", chatId: 7,
+    item: { messageId: 50, fileId: "only", mediaKind: "photo" },
+  });
+});
+
+test("callback_query: CB.UPLOAD_CANCEL routes to uploadCancel for owner only", () => {
+  const cbUpdate = (fromId: number) => ({
+    update_id: 99,
+    callback_query: { id: "q1", from: { id: fromId, is_bot: false, first_name: "U" }, data: CB.UPLOAD_CANCEL, message: { message_id: 10, date: 1, chat: { id: 7, type: "private" as const } } },
+  });
+  assert.deepEqual(route(cbUpdate(5), 5), { kind: "uploadCancel", chatId: 7 });
+  assert.deepEqual(route(cbUpdate(99), 5), { kind: "notAuthorized", chatId: 7, fromId: 99 });
+});

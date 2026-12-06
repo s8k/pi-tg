@@ -5,7 +5,7 @@
 // confirmed text stays as the answer under the final marker.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Mirror, type MirrorMessage } from "../src/mirror.ts";
+import { Mirror, THINKING_WORDS, type MirrorMessage } from "../src/mirror.ts";
 import { blocksLen, type TgBlock } from "../src/rich-blocks.ts";
 import { RICH_CAP, DRAFT_TAIL_CAP } from "../src/markdown.ts";
 import { makeMirrorDeps, tick } from "./mirror-helpers.ts";
@@ -661,4 +661,15 @@ test("pauseForDialog waits for an in-flight draft send — the segment must land
   });
   assert.notEqual(segIdx, -1, "the segment was sent");
   assert.ok(segIdx > lastDraftIdx, `the segment landed after the in-flight draft (seg=${segIdx}, lastDraft=${lastDraftIdx})`);
+});
+
+test("THINKING_WORDS: unique single-word verbs with misleading tool/network labels removed", () => {
+  assert.equal(THINKING_WORDS.length, 65);
+  assert.equal(new Set(THINKING_WORDS).size, THINKING_WORDS.length, "no duplicate words");
+  for (const w of THINKING_WORDS) {
+    assert.match(w, /^[A-Z][a-z]+$/, `single capitalized word required for spinner regex: ${w}`);
+  }
+  for (const banned of ["Translating", "Connecting", "Bridging", "Tracing", "Navigating", "Exploring", "Gathering", "Unraveling", "Aligning"]) {
+    assert.ok(!THINKING_WORDS.includes(banned), `removed confusing word: ${banned}`);
+  }
 });

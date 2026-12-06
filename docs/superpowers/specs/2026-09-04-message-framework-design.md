@@ -516,7 +516,7 @@ Order matters: T1 before T6 (lane 2 renders into the same bottom line).
 
 - `node --test "tests/*.test.ts"` — full suite green (290 + new).
 - `npx tsc --noEmit` — clean.
-- `docs/plans/2026-09-02-two-message-mirror-design.md` synced: D3/D4
+- `docs/superpowers/specs/2026-09-02-two-message-mirror-design.md` synced: D3/D4
   bottom-line rule, D4 silent final (notification-rule section), pointer to
   this doc.
 - **Live checklist** (manual, Telegram; this session is the mirrored one):

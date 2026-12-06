@@ -1,9 +1,11 @@
-import type { TgUpdate } from "./telegram-client.ts";
+import type { TgUpdate, TgMessage, TgDocument, TgVideo, TgAudio, TgVoice, TgAnimation } from "./telegram-client.ts";
 import { blocksToPlainText } from "./rich-blocks.ts";
+import type { InboundMediaItem } from "./inbound-media.ts";
 
 /** Compact callback_data builders — every value ≤ 64 bytes (Telegram limit). */
 export const CB = {
   STOP: "stop",
+  UPLOAD_CANCEL: "uc",
   session: (i: number) => `s:${i}`,
   model: (i: number) => `m:${i}`,
   thinking: (i: number) => `t:${i}`,
@@ -31,6 +33,7 @@ export type TgAction =
   | { kind: "thinkingSet"; chatId: number; index: number }
   | { kind: "status"; chatId: number }
   | { kind: "stop"; chatId: number; draftId?: number } // draftId set for the native Stop (stopped_message_generation): the stopped draft's id
+  | { kind: "uploadCancel"; chatId: number }
   | { kind: "level_mute"; chatId: number }
   | { kind: "level_minimal"; chatId: number }
   | { kind: "level_full"; chatId: number }
@@ -41,6 +44,10 @@ export type TgAction =
   | { kind: "kill"; chatId: number; yes: boolean; nonce?: string }
   | { kind: "clear"; chatId: number; doIt: boolean; nonce?: string }
   | { kind: "prompt"; chatId: number; text: string }
+  /** One inbound media attachment (any kind) — routed to the media collector, never command-parsed. */
+  | { kind: "mediaPrompt"; chatId: number; item: InboundMediaItem }
+  /** A coalesced multi-file batch (from InboundMediaCollector) → one literal prompt. */
+  | { kind: "mediaBatchPrompt"; chatId: number; items: InboundMediaItem[]; caption?: string }
   | { kind: "dialogAnswer"; chatId: number; dialogId: number; index: number }
   | { kind: "dialogCancel"; chatId: number; dialogId: number }
   | { kind: "dialogText"; chatId: number; replyToMessageId: number; text: string }
@@ -139,6 +146,7 @@ export function route(
     }
     const d = cb.data ?? "";
     if (d === CB.STOP) return { kind: "stop", chatId };
+    if (d === CB.UPLOAD_CANCEL) return { kind: "uploadCancel", chatId };
     if (d.startsWith("s:")) return { kind: "sessionActivate", chatId, index: Number(d.slice(2)) };
     if (d.startsWith("m:")) return { kind: "modelSet", chatId, index: Number(d.slice(2)) };
     if (d.startsWith("t:")) return { kind: "thinkingSet", chatId, index: Number(d.slice(2)) };
@@ -164,14 +172,30 @@ export function route(
 
   const msg = update.message;
   if (!msg) return { kind: "ignore" }; // edited_message, etc.
+  if (msg.from?.is_bot) return { kind: "ignore" };
+  // Inbound media (photo / document / video / audio / voice / animation):
+  // a media item is a MEDIA prompt — its caption is a LITERAL prompt, never
+  // routed through / command parsing, isDialogMessage/plainAnswer, or the
+  // unpaired pair path beyond the /start check. The largest PhotoSize wins.
+  const item = extractMediaItem(msg);
+  if (item) {
+    const chatId = msg.chat.id;
+    const fromId = msg.from?.id ?? -1;
+    if (ownerId === undefined) {
+      const t = msg.caption?.trim();
+      if (t === "/start" || t?.startsWith("/start@")) return { kind: "pair", chatId, fromId };
+      return { kind: "notAuthorized", chatId, fromId };
+    }
+    if (fromId !== ownerId) return { kind: "notAuthorized", chatId, fromId };
+    return { kind: "mediaPrompt", chatId, item };
+  }
   // R9 (live 2026-10-08): an incoming rich message (e.g. forwarded) carries
   // `rich_message` blocks and NO `text` — project to plain text so it routes
   // like text instead of being silently ignored. `text` wins if both present.
   const rawText = msg.text ?? (msg.rich_message ? blocksToPlainText(msg.rich_message.blocks) : undefined);
-  if (!rawText) return { kind: "ignore" }; // non-text (photo, …), empty
+  if (!rawText) return { kind: "ignore" }; // non-text, empty
   const chatId = msg.chat.id;
   const fromId = msg.from?.id ?? -1;
-  if (msg.from?.is_bot) return { kind: "ignore" };
 
   if (ownerId === undefined) {
     const t = rawText.trim();
@@ -219,4 +243,49 @@ export function route(
     }
   }
   return { kind: "prompt", chatId, text };
+}
+
+/**
+ * Extract the single inbound media item from a message, if any. Field
+ * priority: photo → animation → document → video → audio → voice.
+ * Telegram sends BOTH `animation` and `document` on GIFs — the order above
+ * guarantees exactly ONE item per message (the more specific `animation`
+ * wins). The caption is trimmed; whitespace-only captions are omitted.
+ */
+function extractMediaItem(msg: TgMessage): InboundMediaItem | undefined {
+  const caption = msg.caption?.trim();
+  const base = {
+    messageId: msg.message_id,
+    ...(msg.media_group_id !== undefined ? { mediaGroupId: msg.media_group_id } : {}),
+    ...(caption ? { caption } : {}),
+  };
+  if (msg.photo && msg.photo.length > 0) {
+    // the largest PhotoSize is the highest resolution (Telegram lists small → large)
+    const largest = msg.photo.reduce((best, p) =>
+      p.width * p.height > best.width * best.height ? p : best,
+    );
+    return { ...base, fileId: largest.file_id, mediaKind: "photo" };
+  }
+  const fromNamed = (m: TgDocument | TgVideo | TgAudio | TgAnimation): Omit<InboundMediaItem, "mediaKind"> => ({
+    ...base,
+    fileId: m.file_id,
+    ...(m.file_name !== undefined ? { filename: m.file_name } : {}),
+    ...(m.mime_type !== undefined ? { mimeType: m.mime_type } : {}),
+    ...(m.file_size !== undefined ? { fileSize: m.file_size } : {}),
+  });
+  if (msg.animation) return { ...fromNamed(msg.animation), mediaKind: "animation" };
+  if (msg.document) return { ...fromNamed(msg.document), mediaKind: "document" };
+  if (msg.video) return { ...fromNamed(msg.video), mediaKind: "video" };
+  if (msg.audio) return { ...fromNamed(msg.audio), mediaKind: "audio" };
+  if (msg.voice) {
+    const v: TgVoice = msg.voice;
+    return {
+      ...base,
+      fileId: v.file_id,
+      ...(v.mime_type !== undefined ? { mimeType: v.mime_type } : {}),
+      ...(v.file_size !== undefined ? { fileSize: v.file_size } : {}),
+      mediaKind: "voice",
+    };
+  }
+  return undefined;
 }

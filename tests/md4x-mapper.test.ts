@@ -1,5 +1,5 @@
 // The md4x AST→TgBlock mapper (src/md4x-mapper.ts) — T3/T4/T5/T6 of the
-// migration plan (docs/plans/2026-10-07-md4x-parser-migration.md).
+// migration plan (docs/superpowers/plans/2026-10-07-md4x-parser-migration.md).
 //
 // These tests pin the NEW implementation in isolation (V2 exports). At T7 the
 // public exports in rich-blocks.ts flip to these, and the original ~130
