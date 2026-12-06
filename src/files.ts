@@ -32,7 +32,7 @@ export type StageFileResult =
   | { ok: false; displayPath: string; reason: string };
 
 /** The kind of Telegram media an inbound attachment carried. */
-export type InboundMediaKind = "photo" | "document" | "video" | "audio" | "voice" | "animation";
+export type InboundMediaKind = "photo" | "document" | "video" | "audio" | "voice" | "animation" | "sticker";
 
 /** A persisted inbound attachment (src/files.ts saves it; the bridge turns it into prompt text + an optional image part). */
 export interface SavedAttachment {
@@ -285,6 +285,7 @@ const INBOUND_FALLBACK_EXT: Record<InboundMediaKind, string> = {
   audio: "mp3",
   voice: "ogg",
   animation: "mp4",
+  sticker: "webp",
 };
 /** A few common Telegram-declared MIME types → extension (fallback-name only). */
 const INBOUND_EXT_BY_MIME: Record<string, string> = {
@@ -302,6 +303,7 @@ const INBOUND_EXT_BY_MIME: Record<string, string> = {
   "image/svg+xml": "svg",
   "application/pdf": "pdf",
   "application/zip": "zip",
+  "application/x-tgsticker": "tgs",
   "text/plain": "txt",
 };
 
@@ -340,10 +342,10 @@ export function sanitizeInboundFilename(raw: string | undefined, fallbackExt: st
  * Persist a downloaded inbound attachment of ANY media kind. Photos
  * delegate to saveInboundPhoto (`photo-<chat>-<msg>.<ext>`, always an
  * image). Everything else is written UNMODIFIED to
- * `file-<chat>-<msg>-<sanitizedName>` (mode 0o600); only a `document` whose
- * magic bytes sniff as a Pi-supported raster image is reported as an image
- * (mislabeled files — e.g. SVG bytes with an image/png MIME — never get an
- * ImageContent, so vision APIs can't break on them).
+ * `file-<chat>-<msg>-<sanitizedName>` (mode 0o600); only a `document` or a
+ * `sticker` whose magic bytes sniff as a Pi-supported raster image is
+ * reported as an image (mislabeled files — e.g. SVG bytes with an image/png
+ * MIME — never get an ImageContent, so vision APIs can't break on them).
  */
 export function saveInboundAttachment(
   dir: string,
@@ -356,15 +358,19 @@ export function saveInboundAttachment(
     const saved = saveInboundPhoto(dir, chatId, messageId, bytes);
     return { path: saved.path, isImage: true, mimeType: saved.mimeType, base64: saved.base64 };
   }
-  const fallbackExt = INBOUND_EXT_BY_MIME[meta.mimeType ?? ""] ?? INBOUND_FALLBACK_EXT[meta.mediaKind];
+  const raster =
+    meta.mediaKind === "document" || meta.mediaKind === "sticker"
+      ? sniffRasterImageMime(bytes)
+      : undefined;
+  // Prefer magic-byte truth for synthesized fallback extensions (when filename
+  // is absent) so the on-disk extension matches the sniffed MIME type.
+  const fallbackExt =
+    raster?.ext ?? INBOUND_EXT_BY_MIME[meta.mimeType ?? ""] ?? INBOUND_FALLBACK_EXT[meta.mediaKind];
   const safeName = sanitizeInboundFilename(meta.filename, fallbackExt);
   const path = join(dir, `file-${chatId}-${messageId}-${safeName}`);
   writeFileSync(path, bytes, { mode: 0o600 });
-  if (meta.mediaKind === "document") {
-    const raster = sniffRasterImageMime(bytes);
-    if (raster) {
-      return { path, isImage: true, mimeType: raster.mimeType, base64: Buffer.from(bytes).toString("base64") };
-    }
+  if (raster) {
+    return { path, isImage: true, mimeType: raster.mimeType, base64: Buffer.from(bytes).toString("base64") };
   }
   return { path, isImage: false, ...(meta.mimeType !== undefined ? { mimeType: meta.mimeType } : {}) };
 }

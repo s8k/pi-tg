@@ -71,6 +71,66 @@ test("mediaBatchPrompt (idle, single photo item): literal caption + image part, 
   assert.equal(sends.length, 0, "no queued-ack send while idle");
 });
 
+test("mediaBatchPrompt (idle, static sticker, no caption): [Attached image] + inline image/webp part, expandPromptTemplates false", async () => {
+  const { pi, deps, dlCalls } = mediaSetup({
+    download: async (item) => {
+      assert.equal(item.mediaKind, "sticker", "the sticker item flows through downloadAttachment unchanged");
+      return { path: "/tmp/pi-tg-x/file-7-10-attachment.webp", isImage: true, mimeType: "image/webp", base64: "UklGRi" };
+    },
+  });
+  const bridge = new SessionBridge(deps);
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [{ messageId: 10, fileId: "st1", mediaKind: "sticker", mimeType: "image/webp" }],
+  });
+  assert.equal(dlCalls.length, 1);
+  const p = pi.sentPrompts[0]!;
+  assert.equal(p.text, "[Attached image: /tmp/pi-tg-x/file-7-10-attachment.webp]");
+  assert.deepEqual(p.images, [{ type: "image", data: "UklGRi", mimeType: "image/webp" }]);
+  assert.equal(p.expandPromptTemplates, false);
+});
+
+test("mediaBatchPrompt (idle, animated + video stickers): [Attached file] lines, no images, expandPromptTemplates false", async () => {
+  const { pi, deps } = mediaSetup({
+    download: async (item) =>
+      item.messageId === 1
+        ? { path: "/tmp/pi-tg-x/file-7-1-attachment.tgs", isImage: false, mimeType: "application/x-tgsticker" }
+        : { path: "/tmp/pi-tg-x/file-7-2-attachment.webm", isImage: false, mimeType: "video/webm" },
+  });
+  const bridge = new SessionBridge(deps);
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [
+      { messageId: 1, fileId: "st1", mediaKind: "sticker", mimeType: "application/x-tgsticker" },
+      { messageId: 2, fileId: "st2", mediaKind: "sticker", mimeType: "video/webm" },
+    ],
+  });
+  const p = pi.sentPrompts[0]!;
+  assert.equal(p.text, "[Attached file: /tmp/pi-tg-x/file-7-1-attachment.tgs]\n[Attached file: /tmp/pi-tg-x/file-7-2-attachment.webm]");
+  assert.equal(p.images, undefined, "animated/video stickers never produce image parts");
+  assert.equal(p.expandPromptTemplates, false);
+});
+
+test("mediaBatchPrompt: filename-less sticker download failure → ⚠️ sticker: <reason> (falls back to mediaKind)", async () => {
+  const { pi, out, deps, onPromptAcceptedCalls } = mediaSetup({
+    download: async () => { throw new Error("network timeout"); },
+  });
+  const bridge = new SessionBridge(deps);
+  await bridge.dispatch({
+    kind: "mediaBatchPrompt",
+    chatId: 7,
+    items: [{ messageId: 10, fileId: "st1", mediaKind: "sticker", mimeType: "image/webp" }],
+  });
+  const warns = out.calls.filter((c) => c.kind === "send" && c.text?.startsWith("⚠️"));
+  assert.equal(warns.length, 1);
+  assert.equal(warns[0]!.text, "⚠️ sticker: network timeout");
+  assert.equal(warns[0]!.opts?.parseMode, null);
+  assert.equal(pi.sentPrompts.length, 0);
+  assert.equal(onPromptAcceptedCalls(), 0);
+});
+
 test("mediaBatchPrompt with a text-only model: still dispatches the path text and the image part", async () => {
   const pi = new FakePi({ model: { id: "qwen", name: "Qwen", provider: "local", reasoning: false } as PiModel });
   const out = new FakeOut();

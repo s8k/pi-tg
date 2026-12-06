@@ -1,4 +1,4 @@
-import type { TgUpdate, TgMessage, TgDocument, TgVideo, TgAudio, TgVoice, TgAnimation } from "./telegram-client.ts";
+import type { TgUpdate, TgMessage, TgDocument, TgVideo, TgAudio, TgVoice, TgAnimation, TgSticker } from "./telegram-client.ts";
 import { blocksToPlainText } from "./rich-blocks.ts";
 import type { InboundMediaItem } from "./inbound-media.ts";
 
@@ -173,7 +173,7 @@ export function route(
   const msg = update.message;
   if (!msg) return { kind: "ignore" }; // edited_message, etc.
   if (msg.from?.is_bot) return { kind: "ignore" };
-  // Inbound media (photo / document / video / audio / voice / animation):
+  // Inbound media (photo / document / video / audio / voice / animation / sticker):
   // a media item is a MEDIA prompt — its caption is a LITERAL prompt, never
   // routed through / command parsing, isDialogMessage/plainAnswer, or the
   // unpaired pair path beyond the /start check. The largest PhotoSize wins.
@@ -247,7 +247,7 @@ export function route(
 
 /**
  * Extract the single inbound media item from a message, if any. Field
- * priority: photo → animation → document → video → audio → voice.
+ * priority: photo → animation → document → video → audio → voice → sticker.
  * Telegram sends BOTH `animation` and `document` on GIFs — the order above
  * guarantees exactly ONE item per message (the more specific `animation`
  * wins). The caption is trimmed; whitespace-only captions are omitted.
@@ -285,6 +285,21 @@ function extractMediaItem(msg: TgMessage): InboundMediaItem | undefined {
       ...(v.mime_type !== undefined ? { mimeType: v.mime_type } : {}),
       ...(v.file_size !== undefined ? { fileSize: v.file_size } : {}),
       mediaKind: "voice",
+    };
+  }
+  if (msg.sticker) {
+    const s: TgSticker = msg.sticker;
+    const mimeType = s.is_animated
+      ? "application/x-tgsticker"
+      : s.is_video
+        ? "video/webm"
+        : "image/webp";
+    return {
+      ...base,
+      fileId: s.file_id,
+      mimeType,
+      ...(s.file_size !== undefined ? { fileSize: s.file_size } : {}),
+      mediaKind: "sticker",
     };
   }
   return undefined;
