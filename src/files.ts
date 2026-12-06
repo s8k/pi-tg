@@ -496,3 +496,13 @@ export function preflightAndGroupFiles(
   flush();
   return { batches, excluded };
 }
+
+/** Format the non-error text returned to the LLM from `pi_tg_send_file`. */
+export function formatSendFileToolResult(
+  queued: number,
+  skipped: readonly { displayPath: string; reason: string }[],
+): string {
+  if (skipped.length === 0) return "Queued for Telegram delivery.";
+  const items = skipped.map((s) => `${basename(s.displayPath) || s.displayPath || "(empty)"} (${s.reason})`).join(", ");
+  return queued > 0 ? `Queued ${queued} file(s). Skipped: ${items}.` : `Skipped: ${items}.`;
+}

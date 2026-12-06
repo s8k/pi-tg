@@ -15,6 +15,7 @@ import {
   mimeFor,
   preflightAndGroupFiles,
   formatUploadProgressParts,
+  formatSendFileToolResult,
   GROUP_MAX_BYTES,
   GROUP_MAX_FILES,
   TG_MAX_DOWNLOAD_BYTES,
@@ -523,4 +524,19 @@ test("sanitizeInboundFilename: >120-char truncation never lands on a space/dot (
   assert.ok(dotted.length <= 120, `dotted length ${dotted.length} ≤ 120`);
   assert.ok(!/[\s.]$/.test(dotted), `must not end with a space/dot: ${JSON.stringify(dotted.slice(-5))}`);
   assert.equal(dotted, "a".repeat(119));
+});
+
+test("formatSendFileToolResult: all valid, mixed queued + skipped, and all skipped", () => {
+  assert.equal(formatSendFileToolResult(2, []), "Queued for Telegram delivery.");
+  assert.equal(
+    formatSendFileToolResult(1, [{ displayPath: "/proj/out/video.mp4", reason: "exceeds Telegram limit (70 MB > 50 MB)" }]),
+    "Queued 1 file(s). Skipped: video.mp4 (exceeds Telegram limit (70 MB > 50 MB)).",
+  );
+  assert.equal(
+    formatSendFileToolResult(0, [
+      { displayPath: "video.mp4", reason: "exceeds Telegram limit (70 MB > 50 MB)" },
+      { displayPath: "/tmp/missing.png", reason: "file not found" },
+    ]),
+    "Skipped: video.mp4 (exceeds Telegram limit (70 MB > 50 MB)), missing.png (file not found).",
+  );
 });

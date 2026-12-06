@@ -64,7 +64,13 @@ const sentMessages: string[] = [];
 const contentMessages: { content: unknown; opts: unknown }[] = [];
 // pi_tg_send_file registrations + the active-tools list (pi's runtime
 // auto-activates a freshly registered tool — mimic that starting state).
-const registeredTools: { name: string; execute: (...args: unknown[]) => Promise<unknown> }[] = [];
+const registeredTools: {
+  name: string;
+  description?: string;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+  execute: (...args: unknown[]) => Promise<unknown>;
+}[] = [];
 let activeTools = ["read", "bash", "edit", "write", "pi_tg_send_file"];
 // The ctx the fake pi hands to the /tg command handler (the handler stores it
 // as the adapter's cmdCtx). Minimal by default; a test whose action reads ctx
@@ -76,7 +82,7 @@ piTelegram({
     if (name === "tg:config") tgConfigCommand = def as typeof tgConfigCommand;
     if (name === "tg:unpair") tgUnpairCommand = def as typeof tgUnpairCommand;
   },
-  registerTool: (tool: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) => {
+  registerTool: (tool: (typeof registeredTools)[number]) => {
     registeredTools.push(tool);
   },
   getActiveTools: () => [...activeTools],
@@ -2101,9 +2107,17 @@ test("smoke: pi_tg_send_file stages valid files into m3 and logs ⚠️ skipped 
   await waitFor(() => calls.some((c) => c.method === "sendRichMessageDraft"), "draft spawn");
   // call the tool with one valid + one missing path
   const tool = registeredTools.find((t) => t.name === "pi_tg_send_file")!;
+  assert.equal(tool.description, "Attach one or more local files as-is to send to the user in Telegram.");
+  assert.equal(tool.promptSnippet, "Send local files or screenshots to the user in Telegram");
+  assert.deepEqual(tool.promptGuidelines, [
+    "When the user asks to receive or view local or generated files, images, or screenshots, call pi_tg_send_file with their paths.",
+    "Send existing files as-is: never modify, compress, or re-encode originals to send them, and never split files unless the user approves (keeping the original intact).",
+  ]);
+  const validOnly = (await tool.execute("call-0", { paths: [validPath] }, undefined, undefined, fakeCtx)) as { content: { type: string; text: string }[]; isError?: boolean };
+  assert.equal(validOnly.content[0]!.text, "Queued for Telegram delivery.");
   const result = (await tool.execute("call-1", { paths: [validPath, missingPath] }, undefined, undefined, fakeCtx)) as { content: { type: string; text: string }[]; isError?: boolean };
   assert.notEqual(result.isError, true, "the tool resolves without error — skipped files log ⚠️ instead");
-  assert.match(result.content[0]!.text, /Queued for Telegram delivery/);
+  assert.equal(result.content[0]!.text, "Queued 1 file(s). Skipped: missing.png (file not found).");
 
   handlers.get("message_start")!({ message: { role: "assistant", content: [] } });
   handlers.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "The answer is 42." }], stopReason: "stop" } });

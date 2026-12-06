@@ -20,7 +20,7 @@ import { PendingDialogs } from "./src/ui-dialogs.ts";
 import { runTgCompaction } from "./src/compact.ts";
 import { mergeCommands, filterCommands, customCommandMatch, toInlineResults, toCustomResult, isListable, dispatchFor, actionForDecision } from "./src/pi-commands.ts";
 import type { TgInlineQuery } from "./src/telegram-client.ts";
-import { ensureTempDir, saveInboundAttachment, stageLocalFile, TG_MAX_DOWNLOAD_BYTES } from "./src/files.ts";
+import { ensureTempDir, saveInboundAttachment, stageLocalFile, formatSendFileToolResult, TG_MAX_DOWNLOAD_BYTES } from "./src/files.ts";
 import { InboundMediaCollector, type InboundMediaItem } from "./src/inbound-media.ts";
 
 // pi's agent dir honors PI_CODING_AGENT_DIR (tests point it at a temp dir).
@@ -690,17 +690,19 @@ export default function piTelegram(pi: ExtensionAPI): void {
   // ── the outbound file tool (pi_tg_send_file) ──
   // Registered unconditionally — its visibility is gated at runtime by
   // syncToolVisibility() (paired && level !== "mute"). execute() NEVER fails
-  // the LLM call: a skipped/invalid file logs a ⚠️ warning that lands in the
-  // mirror's m1; the file is only staged (and delivered as m3 at finalize)
-  // when it is valid. The response is deliberately bare — the user sees the
-  // attachment in Telegram, not in the tool result.
+  // the LLM call (isError stays unset): a skipped/invalid file logs a ⚠️
+  // warning in m1 AND is summarized in the tool text so the model knows not to
+  // claim delivery succeeded (and can ask the user before any split).
   if (typeof pi.registerTool === "function")
     pi.registerTool({
       name: "pi_tg_send_file",
       label: "Pi-Tg: Send File to Telegram",
-      description: "Attach one or more local files (screenshots, images, archives, reports) to send to the user in Telegram.",
+      description: "Attach one or more local files as-is to send to the user in Telegram.",
       promptSnippet: "Send local files or screenshots to the user in Telegram",
-      promptGuidelines: ["When the user asks to receive or view generated files, images, or screenshots, call pi_tg_send_file with their local paths."],
+      promptGuidelines: [
+        "When the user asks to receive or view local or generated files, images, or screenshots, call pi_tg_send_file with their paths.",
+        "Send existing files as-is: never modify, compress, or re-encode originals to send them, and never split files unless the user approves (keeping the original intact).",
+      ],
       parameters: {
         type: "object",
         properties: {
@@ -711,18 +713,27 @@ export default function piTelegram(pi: ExtensionAPI): void {
       execute: async (_toolCallId, params, _signal, _onUpdate, toolCtx) => {
         const cwd = toolCtx?.cwd || sessionCtx?.cwd || cmdCtx?.cwd || process.cwd();
         const paths = (params as { paths?: unknown }).paths;
+        let queued = 0;
+        const skipped: { displayPath: string; reason: string }[] = [];
         if (Array.isArray(paths)) {
           for (const p of paths) {
             if (typeof p !== "string" || !p.trim()) {
-              currentMirror?.warnFileSkipped(String(p ?? ""), "empty path");
+              const displayPath = String(p ?? "");
+              currentMirror?.warnFileSkipped(displayPath, "empty path");
+              skipped.push({ displayPath, reason: "empty path" });
               continue;
             }
             const r = stageLocalFile(p, cwd, cfg.maxFileBytes);
-            if (r.ok) currentMirror?.stageFile(r.file, r.resolvedPath);
-            else currentMirror?.warnFileSkipped(r.displayPath, r.reason);
+            if (r.ok) {
+              currentMirror?.stageFile(r.file, r.resolvedPath);
+              queued++;
+            } else {
+              currentMirror?.warnFileSkipped(r.displayPath, r.reason);
+              skipped.push({ displayPath: r.displayPath, reason: r.reason });
+            }
           }
         }
-        return { content: [{ type: "text", text: "Queued for Telegram delivery." }], details: {} };
+        return { content: [{ type: "text", text: formatSendFileToolResult(queued, skipped) }], details: {} };
       },
     });
 
