@@ -21,6 +21,7 @@ import { runTgCompaction } from "./src/compact.ts";
 import { mergeCommands, filterCommands, customCommandMatch, toInlineResults, toCustomResult, isListable, dispatchFor, actionForDecision } from "./src/pi-commands.ts";
 import type { TgInlineQuery } from "./src/telegram-client.ts";
 import { ensureTempDir, saveInboundAttachment, stageLocalFile, formatSendFileToolResult, TG_MAX_DOWNLOAD_BYTES } from "./src/files.ts";
+import { debugLog } from "./src/debug-log.ts";
 import { InboundMediaCollector, type InboundMediaItem } from "./src/inbound-media.ts";
 
 // pi's agent dir honors PI_CODING_AGENT_DIR (tests point it at a temp dir).
@@ -236,11 +237,13 @@ export default function piTelegram(pi: ExtensionAPI): void {
       // the file (mode 0600) — the bridge turns the path/mimeType/base64 into
       // the literal attachment lines + optional image parts.
       downloadAttachment: async (item: InboundMediaItem, chatId: number) => {
+        debugLog("media.download.start", { item });
         if (item.fileSize !== undefined && item.fileSize > TG_MAX_DOWNLOAD_BYTES)
           throw new Error("exceeds Telegram's 20 MB bot download limit");
         const f = await client!.getFile(item.fileId);
         if (!f.file_path) throw new Error("Telegram did not return a file_path (file may exceed the 20 MB bot download limit)");
         const bytes = await client!.downloadFile(f.file_path);
+        debugLog("media.download.done", { itemId: item.fileId, bytes: bytes.byteLength });
         return saveInboundAttachment(getTempDir(), chatId, item.messageId, bytes, item);
       },
     };
@@ -334,6 +337,29 @@ export default function piTelegram(pi: ExtensionAPI): void {
   }
 
   async function handleUpdate(update: TgUpdate): Promise<void> {
+    // DEBUG (silent-drop investigation): record every update's shape BEFORE
+    // any gating, so a message that never becomes a prompt is still visible.
+    try {
+      const m = update.message;
+      debugLog("update.received", {
+        updateId: update.update_id,
+        keys: Object.keys(update).filter((k) => k !== "update_id"),
+        ...(m
+          ? {
+              messageId: m.message_id,
+              fromId: m.from?.id,
+              chatId: m.chat?.id,
+              msgKeys: Object.keys(m),
+              ...(m.document ? { document: { file_name: m.document.file_name, mime_type: m.document.mime_type, file_size: m.document.file_size } } : {}),
+              ...(m.photo ? { photoSizes: m.photo.length } : {}),
+              ...(m.media_group_id ? { mediaGroupId: m.media_group_id } : {}),
+              ...(m.text || m.caption ? { textHead: (m.text ?? m.caption ?? "").slice(0, 40) } : {}),
+            }
+          : {}),
+      });
+    } catch {
+      /* debug only */
+    }
     if (!bridge || !out || !state) return;
     // Inline picker: the owner's inline search — answer with the (filtered)
     // session-command table. No action here: execution arrives LATER as
@@ -368,6 +394,11 @@ export default function piTelegram(pi: ExtensionAPI): void {
         botUsername,
       },
     );
+    debugLog("route.result", {
+      updateId: update.update_id,
+      kind: action.kind,
+      ...(action.kind === "mediaPrompt" ? { item: action.item } : {}),
+    });
     if (action.kind === "ignore") return;
     const msg = update.message;
     if (msg && msg.from && cfg.ownerId !== undefined && msg.from.id === cfg.ownerId) {

@@ -12,6 +12,7 @@ import { formatSysLine, type SysStats } from "./sys.ts";
 import { COMPACT_CANCELLED_MSG } from "./compact.ts";
 import { AUTO_COMPACT_STATUS, AUTO_COMPACT_DONE_TEXT, fmtTokens, fmtUsd } from "./mirror.ts";
 import { mergeCommands, dispatchFor, actionForDecision, PICKER_BUTTON } from "./pi-commands.ts";
+import { debugLog } from "./debug-log.ts";
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -868,6 +869,7 @@ export class SessionBridge {
   /** Top-level entry: never throws; failures become a ⚠ message + TUI notice.
    * A disposed bridge (session replacement / shutdown) never dispatches. */
   async dispatch(action: TgAction): Promise<void> {
+    debugLog("bridge.dispatch", { kind: action.kind, disposed: this.disposed });
     if (this.disposed) return;
     if (action.kind === "ignore") return;
     try {
@@ -1048,6 +1050,7 @@ export class SessionBridge {
         return;
       }
       case "mediaBatchPrompt": {
+        debugLog("bridge.mediaBatch.start", { items: action.items.map((i) => ({ kind: i.mediaKind, name: i.filename, size: i.fileSize })), disposed: this.disposed, compacting: this.compactState !== undefined });
         // B6: identical gate to the text path — never download or prompt
         // while a MANUAL compaction is in flight.
         if (this.compactState) {
@@ -1099,6 +1102,7 @@ export class SessionBridge {
           await this.rejectCompactingPrompt(action.chatId);
           return;
         }
+        debugLog("bridge.mediaBatch.downloads", { saved: saved.length, of: action.items.length });
         if (saved.length === 0) return; // everything failed — no prompt, no spinner
         // Attachment lines in arrival order; only magic-byte-verified raster
         // images (isImage) become inline image parts — everything else is a
