@@ -12,6 +12,7 @@ import { formatSysLine, type SysStats } from "./sys.ts";
 import { COMPACT_CANCELLED_MSG } from "./compact.ts";
 import { AUTO_COMPACT_STATUS, AUTO_COMPACT_DONE_TEXT, fmtTokens, fmtUsd } from "./mirror.ts";
 import { mergeCommands, dispatchFor, actionForDecision, PICKER_BUTTON } from "./pi-commands.ts";
+import { debugLog } from "./debug-log.ts";
 import { BOT_COMMANDS } from "./bot-commands.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -402,6 +403,12 @@ export class SessionBridge {
   private abortOnStart = false;
   /** Expiry for abortOnStart: the flag is only valid for the preflight window — if the run never starts (preflight failure: no agent_start, no agent_settled), the flag must die with the window or it would abort the NEXT unrelated run (a TUI prompt, a /skill). Unref'd. */
   private abortOnStartTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Chats whose stop ack (⏹️ Stopping… → ✔️) is still in flight. Telegram can
+   *  deliver a burst of stopped_message_generation events (field report
+   *  2026-12-07: 7 in 35 ms); while one is pending, further stops for the same
+   *  chat are coalesced instead of each sending their own ack. Cleared when the
+   *  stamp lands (or the send fails — the guard must never leak). */
+  private stopAckPending = new Set<number>();
   /** Resolved by onAgentStart/onAgentSettled/dispose/the fallback timer — wakes a drain waiting for the run to start. */
   private agentStartWaiters: (() => void)[] = [];
   private startTimer: ReturnType<typeof setTimeout> | undefined;
@@ -868,6 +875,7 @@ export class SessionBridge {
   /** Top-level entry: never throws; failures become a ⚠ message + TUI notice.
    * A disposed bridge (session replacement / shutdown) never dispatches. */
   async dispatch(action: TgAction): Promise<void> {
+    debugLog("bridge.dispatch", { kind: action.kind, disposed: this.disposed });
     if (this.disposed) return;
     if (action.kind === "ignore") return;
     try {
@@ -1048,6 +1056,7 @@ export class SessionBridge {
         return;
       }
       case "mediaBatchPrompt": {
+        debugLog("bridge.mediaBatch.start", { items: action.items.map((i) => ({ kind: i.mediaKind, name: i.filename, size: i.fileSize })), disposed: this.disposed, compacting: this.compactState !== undefined });
         // B6: identical gate to the text path — never download or prompt
         // while a MANUAL compaction is in flight.
         if (this.compactState) {
@@ -1099,6 +1108,7 @@ export class SessionBridge {
           await this.rejectCompactingPrompt(action.chatId);
           return;
         }
+        debugLog("bridge.mediaBatch.downloads", { saved: saved.length, of: action.items.length });
         if (saved.length === 0) return; // everything failed — no prompt, no spinner
         // Attachment lines in arrival order; only magic-byte-verified raster
         // images (isImage) become inline image parts — everything else is a
@@ -1157,6 +1167,11 @@ export class SessionBridge {
           this.deps.onQueuedAckSent?.(); // e.g. during m3 — bring the 📤 draft back
           return;
         }
+        // Coalesce a burst of stop events (see stopAckPending): a stop whose
+        // ack is still in flight changes nothing — the abort is already on its
+        // way and the stamp will land.
+        if (this.stopAckPending.has(action.chatId)) return;
+        this.stopAckPending.add(action.chatId);
         // A run is active or starting (preflight in flight — pi.isIdle() is
         // still true while the prompt is under async preflight): abort it.
         // Queued prompts must not launch a new run after the aborted one
@@ -1180,9 +1195,20 @@ export class SessionBridge {
         } else {
           pi.abort();
         }
-        const stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
+        let stopMsg: number | undefined;
+        try {
+          stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
+        } catch (err) {
+          this.stopAckPending.delete(action.chatId); // no ack in flight — a later stop must not be blocked forever
+          throw err; // the top-level handler turns it into a ⚠ message
+        }
         this.deps.onQueuedAckSent?.(); // the plain send may have dismissed the upload draft (Run 1's m3)
-        if (stopMsg !== undefined) void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️"); // waits for the aborted turn to end
+        if (stopMsg === undefined) {
+          this.stopAckPending.delete(action.chatId);
+          return;
+        }
+        void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️") // waits for the aborted turn to end
+          .finally(() => { this.stopAckPending.delete(action.chatId); });
         return;
       }
       case "level_mute":

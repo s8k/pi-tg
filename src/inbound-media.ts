@@ -8,6 +8,7 @@
 // Timers are injected so tests are deterministic; index.ts wires real
 // (unref'd) setTimeout/clearTimeout.
 import type { InboundMediaKind } from "./files.ts";
+import { debugLog } from "./debug-log.ts";
 
 /** The rolling coalescing window, measured from the LAST received item. */
 export const MEDIA_COALESCE_MS = 1_500;
@@ -75,6 +76,7 @@ export class InboundMediaCollector {
    *   read while the window is open.
    */
   push(chatId: number, item: InboundMediaItem): Promise<void> | void {
+    debugLog("collector.push", { chatId, kind: item.mediaKind, groupId: item.mediaGroupId, disposed: this.disposed, openBatch: this.pending.has(chatId) });
     if (this.disposed) return;
     const existing = this.pending.get(chatId);
     if (!existing && !item.mediaGroupId) {
@@ -114,6 +116,7 @@ export class InboundMediaCollector {
    */
   flushChat(chatId: number): Promise<boolean> {
     const entry = this.pending.get(chatId);
+    debugLog("collector.flush", { chatId, found: entry !== undefined, items: entry?.items.length ?? 0 });
     if (!entry) return Promise.resolve(false);
     this.pending.delete(chatId);
     if (entry.timer !== undefined) this.deps.clearTimer(entry.timer);
