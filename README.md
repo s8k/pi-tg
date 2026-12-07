@@ -94,6 +94,12 @@ Requires **Node ≥ 22.19** and **Pi ≥ 0.84**.
   - **Size limit:** The Telegram Bot API caps bot downloads at **20 MB** per file — larger files are skipped with a `⚠️` warning without blocking the rest of your upload.
 - **Receiving files from Pi:** Ask Pi to send you screenshots, generated images, archives, or reports — it sends local files back to your chat as unmodified Telegram **documents** (up to **50 MB** per file — the standard Telegram Bot API upload limit, adjustable via `maxFileBytes`; active whenever paired and not in `mute` mode).
 
+<p align="center">
+  <a href="https://github.com/user-attachments/assets/da355a61-7e6a-4c93-894f-33c3536397d5">
+    <img src="docs/images/Pi-Tg_Sending_And_Receiving_Images_And_Files.webp" alt="Sending & Receiving Images and Files" />
+  </a>
+</p>
+
 ### Running Other Pi Commands
 
 Run any command in your active session — Pi built-ins, extension commands, prompt templates, and skills — without typing it by hand:
