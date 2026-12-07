@@ -52,6 +52,46 @@ test("stop: busy → '⏹️ Stopping…' gets stamped '✔️' once the agent i
   assert.equal(edit.text, "⏹️ Stopping… ✔️");
 });
 
+test("stop: burst of stop events while the turn is still busy → ONE '⏹️ Stopping…' ack", async () => {
+  // Field report 2026-12-07: Telegram delivered 7 stopped_message_generation
+  // updates in 35 ms; every one saw the run still busy and sent its own ack.
+  const pi = new FakePi({ busy: true });
+  const adapter = pi.build();
+  // a REAL abort is async — the turn keeps reporting busy until it settles
+  adapter.abort = () => { pi.abortCalls++; };
+  const out = new FakeOut();
+  const bridge = new SessionBridge(makeDeps(adapter, out));
+  await Promise.all(Array.from({ length: 7 }, () => bridge.dispatch({ kind: "stop", chatId: 7 })));
+  const acks = out.calls.filter((c) => c.kind === "send" && c.text === "⏹️ Stopping…");
+  assert.equal(acks.length, 1, "the burst coalesces to a single ack");
+});
+
+test("stop: the coalescing guard clears once the stamp lands — the next stop acks again", async () => {
+  const pi = new FakePi({ busy: true });
+  const out = new FakeOut();
+  const bridge = new SessionBridge(makeDeps(pi.build(), out));
+  await bridge.dispatch({ kind: "stop", chatId: 7 }); // abort → idle; the stamp is fire-and-forget
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(out.calls.some((c) => c.kind === "edit" && c.text === "⏹️ Stopping… ✔️"), "the first ack was stamped");
+  pi.opts.busy = true; // a NEW run starts later
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  const acks = out.calls.filter((c) => c.kind === "send" && c.text === "⏹️ Stopping…");
+  assert.equal(acks.length, 2, "a stop after the previous one settled is NOT coalesced");
+});
+
+test("stop: send failure → the guard clears (a later stop is not blocked forever)", async () => {
+  const pi = new FakePi({ busy: true });
+  const out = new FakeOut();
+  out.sendFailsWith = new Error("network down");
+  const bridge = new SessionBridge(makeDeps(pi.build(), out));
+  await bridge.dispatch({ kind: "stop", chatId: 7 }); // the ack send throws → ⚠ message
+  out.sendFailsWith = undefined;
+  pi.opts.busy = true; // still busy (the abort's effect is async in reality)
+  await bridge.dispatch({ kind: "stop", chatId: 7 });
+  const acks = out.calls.filter((c) => c.kind === "send" && c.text === "⏹️ Stopping…");
+  assert.equal(acks.length, 1, "the failed ack did not leave the guard armed");
+});
+
 test("stop: waitForIdle rejects (context gone) → no stamp, no crash", async () => {
   const pi = new FakePi({ busy: true });
   const adapter = pi.build();

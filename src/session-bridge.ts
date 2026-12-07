@@ -403,6 +403,12 @@ export class SessionBridge {
   private abortOnStart = false;
   /** Expiry for abortOnStart: the flag is only valid for the preflight window — if the run never starts (preflight failure: no agent_start, no agent_settled), the flag must die with the window or it would abort the NEXT unrelated run (a TUI prompt, a /skill). Unref'd. */
   private abortOnStartTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Chats whose stop ack (⏹️ Stopping… → ✔️) is still in flight. Telegram can
+   *  deliver a burst of stopped_message_generation events (field report
+   *  2026-12-07: 7 in 35 ms); while one is pending, further stops for the same
+   *  chat are coalesced instead of each sending their own ack. Cleared when the
+   *  stamp lands (or the send fails — the guard must never leak). */
+  private stopAckPending = new Set<number>();
   /** Resolved by onAgentStart/onAgentSettled/dispose/the fallback timer — wakes a drain waiting for the run to start. */
   private agentStartWaiters: (() => void)[] = [];
   private startTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1161,6 +1167,11 @@ export class SessionBridge {
           this.deps.onQueuedAckSent?.(); // e.g. during m3 — bring the 📤 draft back
           return;
         }
+        // Coalesce a burst of stop events (see stopAckPending): a stop whose
+        // ack is still in flight changes nothing — the abort is already on its
+        // way and the stamp will land.
+        if (this.stopAckPending.has(action.chatId)) return;
+        this.stopAckPending.add(action.chatId);
         // A run is active or starting (preflight in flight — pi.isIdle() is
         // still true while the prompt is under async preflight): abort it.
         // Queued prompts must not launch a new run after the aborted one
@@ -1184,9 +1195,20 @@ export class SessionBridge {
         } else {
           pi.abort();
         }
-        const stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
+        let stopMsg: number | undefined;
+        try {
+          stopMsg = await out.send(action.chatId, "⏹️ Stopping…");
+        } catch (err) {
+          this.stopAckPending.delete(action.chatId); // no ack in flight — a later stop must not be blocked forever
+          throw err; // the top-level handler turns it into a ⚠ message
+        }
         this.deps.onQueuedAckSent?.(); // the plain send may have dismissed the upload draft (Run 1's m3)
-        if (stopMsg !== undefined) void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️"); // waits for the aborted turn to end
+        if (stopMsg === undefined) {
+          this.stopAckPending.delete(action.chatId);
+          return;
+        }
+        void this.stampAfterIdle(action.chatId, stopMsg, "⏹️ Stopping… ✔️") // waits for the aborted turn to end
+          .finally(() => { this.stopAckPending.delete(action.chatId); });
         return;
       }
       case "level_mute":
